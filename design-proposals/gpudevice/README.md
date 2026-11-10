@@ -22,6 +22,8 @@ NVIDIA's vGPU stack changes quickly. Within the last few releases the driver bra
 
 ## Decisions
 
+- [0020. A `GPUClass` toleration has no `tolerationSeconds`](./decisions/0020-a-gpuclass-toleration-has-no-tolerationseconds.md), proposed
+- [0019. GPU usage carries the class a VM was admitted with, so classes may share a resource name](./decisions/0019-gpu-usage-names-the-admitted-class.md), proposed
 - [0018. A vGPU license reaches each VM as a Secret volume, copied only into entitled namespaces](./decisions/0018-a-vgpu-license-reaches-each-vm-as-a-secret-volume.md)
 - [0017. The vGPU entitlement is a Tenant flag stamped on the namespace, not a budget key](./decisions/0017-the-vgpu-entitlement-is-a-tenant-flag.md)
 - [0016. Holding a GPU for a stopped VM is step 2, and stays GPU-specific until DRA can carry it](./decisions/0016-holding-is-step-2-and-stays-gpu-specific.md)
@@ -518,7 +520,7 @@ Step 1:
 - Admission tests for `KubernetesNodes`: a vGPU class entry on a Talos pool is refused, and a passthrough one is accepted.
 - Entitlement tests: a child's flag without the parent's gives no entitlement, a vGPU class entry without it is refused at start, and `remainingBudget` is 0 without it.
 - License tests: a copy exists only in namespaces labelled `"true"` and only for classes with a `license`, carries the token and a `gridd.conf` with the class's `FeatureType`, is refreshed when the hoster's Secret changes, is deleted when the label goes, the class is deleted or drops its `license`, and is kept with `LicenseSecretMissing` while the hoster's Secret is missing; the CRD refuses `license` on a passthrough class and a `featureType` other than `1` and `4`, and defaults `featureType` to `1`; a hoster Secret without the token key gets no copy and sets `LicenseSecretMissing`; the VMI webhook adds the `secret` volume with the `GPULICENSE` label and its disk for a licensed vGPU class only, and the volume is still there after a LiveUpdate sync of the VM.
-- Usage tests: a VM on a class entry shows its GPUs in its `Workload` under the class's resource name while its launcher pod exists.
+- Usage tests: a VM on a class entry shows its GPUs in its `Workload` under `<class>.gpuclass.cozystack.io/devices` while its launcher pod exists; a pod without a usage snapshot stays under the resource name, and GPUs are never counted under both keys.
 - Admission tests for the class schema: the frozen fields, `tolerations` operators, and the class name as a DNS label.
 - Changed existing tests: cozy-lib and tenant chart quotas, `quota_test.go`, `providers_test.go`, and the GPU wiring tests in `bundles_gpu_kubevirt_wiring_test.yaml`.
 - E2E with passthrough GPUs on the GPU runner: a VM on a class entry starts with the GPU, a write over budget is refused, and the `Workload` shows the GPU.
