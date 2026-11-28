@@ -21,6 +21,11 @@ Existing pools without a class keep their legacy Talos path and render unchanged
 - A shared golden-image catalog for VMs and workers, a shared VM template, and an OS-neutral join contract remain separate work. Private worker images wait for that catalog rather than adding a second pull-credential convention here.
 - Implementation work includes cozystack/cozystack#4902 (Cluster API), #4911 (Kairos pools), #4927 (labels/taints) and #4949 (scale from zero). Their current code is not the specification of the changes required below.
 
+## Decisions
+
+- [0002. Existing pools migrate through the worker package controller, shipped before Kairos](./decisions/0002-existing-pools-migrate-through-the-worker-package-controller-before-kairos.md) — moves the migration ahead of Kairos instead of a later stage.
+- [0001. Worker pools carry no OS settings; a different OS profile is a different WorkerClass](./decisions/0001-worker-pools-carry-no-os-settings.md) — withdraws the tenant OS overrides of this proposal.
+
 ## Context
 
 A worker pool currently carries its Talos version, schematic, module-loading settings, registry mirrors, Image Factory endpoint/CA, installer repository and substrate image source. The tenant can set those fields on standalone `KubernetesNodes` applications. KubeVirt workers import a Talos factory disk or clone a catalog golden; Proxmox workers clone a pre-existing VM template. Kernel modules must already be in the image, and loading them is a separate operation from installing an extension.
