@@ -13,6 +13,7 @@ Every public cloud supports multi-homed VMs: OCI secondary VNICs, AWS secondary 
 
 - [`ip-address-claims`](../ip-address-claims/README.md) and EndpointAttachment ([cozystack/community#45](https://github.com/cozystack/community/pull/45)): the public-address side. This proposal adds one field to EndpointAttachment (§4) and otherwise reuses them.
 - cozyplane feature request: [lllamnyp/cozyplane#82](https://github.com/lllamnyp/cozyplane/issues/82); cozyplane implementation: [lllamnyp/cozyplane#83](https://github.com/lllamnyp/cozyplane/pull/83); Cozystack implementation: [cozystack/cozystack#5507](https://github.com/cozystack/cozystack/pull/5507). The CNI side lives in that repository; this proposal covers what Cozystack ships and the tenant-facing shape.
+- External (provider) networks, an existing VLAN where a migrated VM keeps its address and its gateway, are the next step on the same mechanism and are sketched in §5. They are not part of the first change, because such an interface bypasses cozyplane's datapath entirely.
 - Deferred: hot attach and detach of an interface on a running VM; several interfaces into one VPC; secondary private IPs on one interface; source/destination-check exemptions for routing appliances (cozyplane's authorized-forwarder work, lllamnyp/cozyplane#6).
 
 ## Decisions
@@ -123,6 +124,17 @@ spec:
     network: frontend   # new, optional
   loadBalancer: {...}
 ```
+
+### 5. Next step: external networks
+
+A VM migrated from another platform often has to keep its address in an existing VLAN, with the gateway on the router that is already there. On the Kube-OVN variant this is a second interface through a VLAN `NetworkAttachmentDefinition`. On cozyplane, once Multus is installed (§1), the same is a NAD of type `vlan` or `bridge` on a node interface. The plumbing is almost there; what is missing is the API around it:
+
+- Only an operator can declare an external network, since it names a node interface and a VLAN id. A tenant gets the right to use it, the way a `VPCBinding` grants use of a VPC.
+- `networks` in `VMInstance` needs to say which kind of network an entry is, because today every entry on cozyplane is a VPC name.
+- Such an interface is not a cozyplane Port. Security groups, anti-spoofing, floating IPs and per-VPC metering do not apply to it, and the documentation has to say so plainly.
+- An external network can only be a secondary interface. The primary one stays the pod network, which kubelet probes, Services and the console rely on.
+
+This needs new API surface (an operator-scoped network object and a tenant grant), so it gets its own proposal once this one is accepted.
 
 ## User-facing changes
 
