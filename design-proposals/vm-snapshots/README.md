@@ -105,8 +105,8 @@ The driver writes a `Backup` with `driverMetadata` naming the snapshot object, `
 | `targetApplicationRef` to a new `VMDisk` name | `VMDisk` | Restore into a new disk; the source is untouched. |
 | `keepOriginalPVC` (default `true`) | in place | Keep the replaced PVC as `<name>-orig-<hash>`, as the Velero strategy does. |
 
-- Revert a disk in place: suspend the `VMDisk` release and halt every VM using the disk, then replace the PVC with one whose `dataSource` is the snapshot and let CDI adopt it. Then resume and restart. This is the Velero strategy's in-place path with the data mover swapped for `dataSource`.
-- Revert a VM in place: suspend the release, halt the VM (`VirtualMachineRestore` requires it), apply a `VirtualMachineRestore` targeting the same VM, wait for it to complete, then resume and start the VM. The VM keeps its name, `PortClaim`, address and MAC, since the restore rewrites only volumes.
+- Revert a disk in place: refused while a running VM uses the disk, with a message to stop it or to revert the `VMInstance` instead, as the Velero strategy does. Otherwise suspend the `VMDisk` release, replace the PVC with one whose `dataSource` is the snapshot, let CDI adopt it, resume the release and have it upgrade once, so it recreates the DataVolume the preparation removed. This is the Velero strategy's in-place path with the data mover swapped for `dataSource`.
+- Revert a VM in place: suspend the release, halt the VM (`VirtualMachineRestore` requires it), apply a `VirtualMachineRestore` targeting the same VM, wait for it to complete, then resume and start the VM. The restore rewrites only volumes. The VM keeps its name, and its address and MAC are kept wherever the platform keeps them across a restart, which on cozyplane means a VM in a VPC with its `PortClaim`; on the default network a restarted VM gets a new address and MAC, revert or not.
 - Restore a disk into a new `VMDisk`: create a PVC from the snapshot and a `VMDisk` that adopts it, the same handoff the VM import controller uses.
 
 ### 4. Scheduling and retention
