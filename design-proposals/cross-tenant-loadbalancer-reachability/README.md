@@ -14,10 +14,13 @@ tenant's pod and the connection is dropped.
 The proposal splits the fix by the kind of Service:
 
 - **Part A, Services with a selector** (ingress controllers, and the
-  applications published with `external`): widen the tenant egress policy with
-  `toServices` rules on platform-labelled Services. No new datapath; works on
-  every variant, isp-slim included. Every such application has a route for the
-  label except RabbitMQ, which stays as today until one is verified.
+  applications published with `external` or through an endpoint attachment):
+  each published Service carries one generic label, and a platform reconciler
+  renders a policy that grants its backends on the ports the Service itself
+  declares. The platform names no application. No new datapath; works on
+  every Cilium variant, isp-slim included. Every in-tree application has a
+  route for the label except RabbitMQ, which stays as today until one is
+  verified.
 - **Part B, Services of tenant Kubernetes clusters** (kubevirt CCM,
   selectorless): matching their backends in a policy needs Cilium's
   agent-wide `policy-cidr-match-mode=pods`, which would also let a tenant's
@@ -41,6 +44,15 @@ that run tenant clusters (iaas), which are the ones with MetalLB and kube-ovn.
   Security); Part B removes the Cilium frontend that enforces
   `loadBalancerSourceRanges`, so it leaves such a Service to Cilium (Part B,
   Opt-in).
+- **Interacts with:** `design-proposals/endpoint-attachments` (on `main`
+  since 2026-11-30). Its controller renders one `LoadBalancer` Service per
+  attachment and copies no label from the endpoint, and `external` is
+  documented there as legacy. The attachment controller sets Part A's label on
+  the Services it renders itself, so an attached address is covered without
+  any chart (Part A, Endpoint attachments).
+- **Follows:** the platform design principles (cozystack/community#140),
+  principle 1: the platform names no application. Part A's platform side reads
+  only a generic label and the Service's own ports.
 - **Related:** `design-proposals/loadbalancer-announcer-neutrality` — MetalLB
   is the shipped announcer and `loadBalancerClass` the integration point for
   another implementation. Part B keeps MetalLB as allocator and announcer; see
@@ -142,19 +154,22 @@ project, as it is from the Internet and as it already is for a VM.
 - A pod of any tenant reaches the public IP of an opted-in `LoadBalancer`
   Service on its declared ports.
 - Part A opts in every Service of cases 1 and 2 for which a label route exists
-  (all of them but RabbitMQ's, see Part A); Part B opts in the CCM Services of
+  (all of them but RabbitMQ's, see Part A), and every Service rendered for an
+  endpoint attachment; Part B opts in the CCM Services of
   case 3 with `externalTrafficPolicy: Local` and no
   `loadBalancerSourceRanges`. What remains broken is listed,
   not implied.
 - No tenant gains access to another tenant's pods beyond what each part grants:
-  - Part A: the backends of an opted-in Service, on its backend ports, by
+  - Part A: the backends of an opted-in Service, on the backend ports its
+    EndpointSlices list, by
     whatever address reaches them on those ports (public IP, ClusterIP or pod
     IP). A `toServices` grant cannot tell these apart (Security).
   - Part B: the public IP of an opted-in Service, on its declared ports only.
     Its ClusterIP, its backends and the other ports of the tenant cluster stay
     unreachable.
-- Opt-in is set by the platform only. Part A is switched per kind of
-  application, platform-wide. Part B is switched platform-wide for the CCM
+- Opt-in is set by the platform only. Part A is switched on platform-wide by
+  one switch, and each application decides which of its Services carry the
+  label. Part B is switched platform-wide for the CCM
   Services created afterwards, applied to existing ones Service by Service
   with a runbook step, and rolled back per Service (Switches).
 - A Service whose owner restricted its sources is not opened by this change.
@@ -173,63 +188,95 @@ project, as it is from the Internet and as it already is for a VM.
 
 ## Design
 
-### Part A: a policy rule for Services with a selector
+### Part A: a policy per published Service with a selector
 
-The tenant egress CCNP gains one rule per kind of application, on a label the
-platform sets on the published Service. The key is
-`networking.cozystack.io/cross-tenant`; its value is the kind name of the
-table below (`postgres`, `mariadb`, `mongodb`, `redis`, `valkey`, `kafka`,
-`nats`, `opensearch`, `qdrant`, `openbao`, `tcp-balancer`, `vpn`, `ingress`,
-and `rabbitmq` once its route is verified):
+The per-application part lives in the application; the platform part names no
+kind. Each published Service carries one generic label,
+`networking.cozystack.io/cross-tenant: "true"`, set by the application's own
+chart or CR, or by the controller that renders it. Its backend ports are the
+ones the Service already declares: the EndpointSlices of a Service carry its
+target ports resolved to numbers and protocols, named ports included. Nothing
+outside the application restates them.
+
+A reconciler in cozystack-controller watches Services carrying the label and
+their EndpointSlices. For each such Service that has a selector and no
+`loadBalancerSourceRanges`, it renders one `CiliumClusterwideNetworkPolicy`:
 
 ```yaml
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: cross-tenant-<hash of namespace/name>
+  labels:
+    networking.cozystack.io/cross-tenant-namespace: <namespace>
+    networking.cozystack.io/cross-tenant-service: <name>
+spec:
+  endpointSelector: {}
+  enableDefaultDeny:
+    egress: false
+    ingress: false
+  egress:
   - toServices:
-    - k8sServiceSelector:
-        selector:
-          matchLabels:
-            networking.cozystack.io/cross-tenant: postgres
+    - k8sService:
+        serviceName: <name>
+        namespace: <namespace>
     toPorts:
-    - ports:
+    - ports:            # from the EndpointSlices, deduplicated
       - port: "5432"
         protocol: TCP
 ```
 
-Cilium matches the selector against Services in every namespace (empty
-`namespace`) and turns each matched Service's own selector into an endpoint
-selector **scoped to that Service's namespace**
-(`newEndpointSelectorForServiceSelector` in `pkg/policy/k8s/service.go`). The
-grant is therefore exactly "the backends of these Services, on these ports",
-which is what the post-translation verdict needs.
+- `toServices` on one named Service: Cilium turns the Service's own selector
+  into an endpoint selector scoped to its namespace
+  (`newEndpointSelectorForServiceSelector` in `pkg/policy/k8s/service.go`), so
+  the grant is "the backends of this Service". No selector is copied.
+- The ports are the **backend** ports, which is what the post-translation
+  verdict needs: tcp-balancer publishes 80 and 443 on container ports 8080 and
+  8443, and its EndpointSlices say 8080 and 8443. A port the application adds
+  or renames reaches the policy with its next EndpointSlice.
+- `endpointSelector: {}` with `enableDefaultDeny` off for both directions adds
+  an allow to every endpoint and puts none of them in default-deny, so pods
+  that had no egress policy keep none. Tenant pods, which the
+  `<tenant>-egress` CCNP already puts in default-deny, gain this one grant.
+- A cluster-scoped object cannot be owned by a namespaced one. The reconciler
+  finds its policies by the two labels and deletes a policy whose Service is
+  gone, unlabelled or restricted; on startup it sweeps the policies whose
+  Service no longer qualifies.
+- A selectorless Service (case 3) is skipped: Part B covers it. A Service
+  carrying `service.kubernetes.io/service-proxy-name` is skipped: the VM mode
+  serves it and VMs are fixed.
 
-The ports of a rule are the **backend** ports, not the Service's: Cilium
-evaluates the translated destination, so tcp-balancer, which publishes 80 and
-443 on container ports 8080 and 8443, needs the latter. The tenant chart renders
-the rules from one map of kind to ports, so adding a kind is one entry there and
-one label in its chart.
+A third-party kind opts in by setting the label on the Services it publishes,
+with no change to the platform. A Service with `loadBalancerSourceRanges` is
+never granted, whichever chart set the label, so the reconciler enforces the
+owner's restriction in one place rather than each chart keying the label on
+its own `sourceRanges` value (cozystack/community#87).
 
-Where the label is set, per kind. Paths are under `packages/apps/`; "chart"
-means the application's own template, the other rows go through an operator's
-CR or a nested chart's values. Inventory read on `main` at `f203a47af`; the
-external Services match the table of cozystack/community#87, §4.
+Where the in-tree applications set the label. Paths are under
+`packages/apps/`; "chart" means the application's own template, the other rows
+go through an operator's CR or a nested chart's values, so the label reaching
+the Service is each application's to test. Inventory read on `main` at
+`f203a47af`; the external Services match the table of cozystack/community#87,
+§4.
 
-| Kind | Published Service(s) | Where the label is set | Backend ports |
-|---|---|---|---|
-| postgres | `<r>-external-write` | chart, `postgres/templates/external-svc.yaml` | 5432 |
-| mariadb, `replicas == 1` | `<r>` | `MariaDB` CR, `spec.service.metadata.labels` (`mariadb/templates/mariadb.yaml`) | 3306 |
-| mariadb, `replicas > 1` | `<r>-primary` | `MariaDB` CR, `spec.primaryService.metadata.labels` | 3306 |
-| mongodb, sharded | `<r>-external` (mongos) | chart, `mongodb/templates/external-svc.yaml` | 27017 |
-| mongodb, replicaset | one per pod | `PerconaServerMongoDB` CR, `replsets[].expose.labels`, the Service labels since `serviceLabels` was deprecated (`mongodb/templates/mongodb.yaml`) | 27017 |
-| redis | `<r>-external-lb` | chart, `redis/templates/service.yaml` | 6379 (target port `redis`) |
-| valkey | `<r>-external-lb` | chart, `valkey/templates/service.yaml` | 6379 (target port `redis`) |
-| kafka | external bootstrap, and one per broker | Strimzi `Kafka` CR, `spec.kafka.template.externalBootstrapService.metadata.labels` and `spec.kafka.template.perPodService.metadata.labels` (`kafka/templates/kafka.yaml`) | 9094 |
-| nats | `<r>` | nested chart values, `service.merge.metadata.labels` (`nats/templates/nats.yaml`) | 4222, the only client port the app enables |
-| opensearch | `<r>-external`, and `<r>-dashboards-external` with `dashboards.enabled` | chart, `opensearch/templates/external-svc.yaml`, both Services | 9200; 5601 |
-| qdrant | `<r>` | nested chart values, `service.additionalLabels` (`qdrant/templates/qdrant.yaml`) | 6333, 6334, 6335 |
-| openbao | `<r>`; `<r>-active` and `<r>-standby` when `replicas > 1`; `<r>-ui` with `ui` (default on) | nested chart values: `server.service.extraLabels`, and in HA `server.service.active.extraLabels` and `server.service.standby.extraLabels`, which the chart reads separately and which inherit `server.service.type`; `ui.extraLabels` (`openbao/templates/openbao.yaml`) | 8200, 8201; 8200 |
-| tcp-balancer | `<r>-haproxy` | chart, `tcp-balancer/templates/service.yaml` | 8080, 8443, 6443, 50000 |
-| vpn | `<r>-vpn`, when `externalIPs` is empty | chart, `vpn/templates/service.yaml`, `LoadBalancer` branch only | 40000 TCP and UDP |
-| ingress | the controller's Service | `packages/extra/ingress/templates/nginx-ingress.yaml`, `controller.service.labels` | 80, 443 |
-| **rabbitmq** | `<r>` | **none verified**, see below | — |
+| Application | Published Service(s) | Where the label is set |
+|---|---|---|
+| postgres | `<r>-external-write` | chart, `postgres/templates/external-svc.yaml` |
+| mariadb, `replicas == 1` | `<r>` | `MariaDB` CR, `spec.service.metadata.labels` (`mariadb/templates/mariadb.yaml`) |
+| mariadb, `replicas > 1` | `<r>-primary` | `MariaDB` CR, `spec.primaryService.metadata.labels` |
+| mongodb, sharded | `<r>-external` (mongos) | chart, `mongodb/templates/external-svc.yaml` |
+| mongodb, replicaset | one per pod | `PerconaServerMongoDB` CR, `replsets[].expose.labels`, the Service labels since `serviceLabels` was deprecated (`mongodb/templates/mongodb.yaml`) |
+| redis | `<r>-external-lb` | chart, `redis/templates/service.yaml` |
+| valkey | `<r>-external-lb` | chart, `valkey/templates/service.yaml` |
+| kafka | external bootstrap, and one per broker | Strimzi `Kafka` CR, `spec.kafka.template.externalBootstrapService.metadata.labels` and `spec.kafka.template.perPodService.metadata.labels` (`kafka/templates/kafka.yaml`) |
+| nats | `<r>` | nested chart values, `service.merge.metadata.labels` (`nats/templates/nats.yaml`) |
+| opensearch | `<r>-external`, and `<r>-dashboards-external` with `dashboards.enabled` | chart, `opensearch/templates/external-svc.yaml`, both Services |
+| qdrant | `<r>` | nested chart values, `service.additionalLabels` (`qdrant/templates/qdrant.yaml`) |
+| openbao | `<r>`; `<r>-active` and `<r>-standby` when `replicas > 1`; `<r>-ui` with `ui` (default on) | nested chart values: `server.service.extraLabels`, and in HA `server.service.active.extraLabels` and `server.service.standby.extraLabels`, which the chart reads separately and which inherit `server.service.type`; `ui.extraLabels` (`openbao/templates/openbao.yaml`) |
+| tcp-balancer | `<r>-haproxy` | chart, `tcp-balancer/templates/service.yaml` |
+| vpn | `<r>-vpn`, when `externalIPs` is empty | chart, `vpn/templates/service.yaml`, `LoadBalancer` branch only |
+| ingress | the controller's Service | `packages/extra/ingress/templates/nginx-ingress.yaml`, `controller.service.labels` |
+| **rabbitmq** | `<r>` | **none verified**, see below |
 
 **rabbitmq stays broken for now.** `RabbitmqCluster.spec.service` takes
 annotations only; a label needs `spec.override.service.metadata.labels`, and
@@ -241,17 +288,28 @@ shown on a lab against the shipped operator before the chart uses it. Until
 then a rabbitmq published with `external` is reachable from the Internet and
 not from other tenants, as today.
 
-For the ingress controllers, an equivalent and smaller change is to extend the
-existing ancestor rule to `cozystack.io/service: ingress` pods in every
-namespace, on 80 and 443. It relies on the same pod label as that rule.
+The label is rendered from the start, whether or not the platform switch is
+on: without the reconciler it grants nothing. Tenants do not set labels on
+these Services; the platform's charts, CRs and controllers render them.
 
-The label is only set when the Service is published **and** carries no source
-restriction: wherever cozystack/community#87 routes `sourceRanges`, the label is
-left off when it is set, so the rule never opens a Service its owner
-restricted. Tenants do not set labels on these Services; the platform's charts
-and CRs render them. The label is rendered whether or not the kind is
-switched on: without a matching rule it grants nothing, and the switch stays
-in one place, the tenant chart (Switches).
+#### Endpoint attachments
+
+`design-proposals/endpoint-attachments` adds `EndpointAttachment`, and its
+controller renders one additive `LoadBalancer` Service per attachment that
+mirrors the endpoint's selector and ports and "copies no labels or annotations
+from the endpoint". `external` is documented there as legacy, to be removed
+once an address-preserving migration exists, so the chart routes above cover
+less over time.
+
+The attachment controller already serves every kind, so it sets the label
+itself, on every Service it renders for an attachment without `method`. The
+label is the controller's own, not copied from the endpoint, so that
+proposal's rule stands. An attachment with `method` is delegated to the VM
+mode (`service-proxy-name`), which Part A skips and which is fixed already.
+The rendered Service has a selector, the mirrored ports and no source ranges,
+so the reconciler above grants its backends on those ports, with no chart
+involved. When `external` goes, Part A keeps covering what attachments
+publish.
 
 What the backend sees: the client pod's IP and identity, not `world`. Tenant
 ingress policies admit `cluster` already, so nothing else changes on that side.
@@ -383,30 +441,43 @@ cozy-proxy design document, section 7.1.
 
 ### Switches
 
-Every switch is a value of the `cozystack.cozystack-platform` Package, set by
-the platform administrator and carried to the applications as a `_cluster`
-key of the `cozystack-values` Secret, like `gateway-class-name`. Tenants
-cannot set it: the API refuses application values whose key starts with `_`
+Both switches are values of the `cozystack.cozystack-platform` Package, set
+by the platform administrator. The platform chart carries each to its reader:
+`packages/core/platform/templates/bundles/system.yaml` for the system
+Packages, as it already derives
+`endpointAttachments.cozyProxyContractImplemented` from the cozy-proxy Package
+it emits, and a `_cluster` key of the `cozystack-values` Secret for the
+applications, like `gateway-class-name`. Tenants cannot set either: the API
+refuses application values whose key starts with `_`
 (`validateNoInternalKeys` in `pkg/registry/apps/application/rest.go`).
 
-| Platform value | Type, default | `_cluster` key | Read by | Effect |
-|---|---|---|---|---|
-| `networking.crossTenantLoadBalancer.kinds` | list of kind names, `[]` | `cross-tenant-lb-kinds` (comma-separated) | `packages/apps/tenant/templates/networkpolicy.yaml` | one Part A rule per listed kind |
-| `networking.crossTenantLoadBalancer.ccmServices` | bool, `false` | `cross-tenant-lb-ccm` | `packages/apps/kubernetes/templates/cloud-config.yaml`, as `loadBalancer.crossTenantL4: true` read by the CCM patch | Part B opt-in on CCM Services created afterwards |
-| `l4LoadBalancer.enabled` of the cozy-proxy chart | bool, `false` | — | `packages/system/cozy-proxy`, set on its Package | runs the L4 mode |
+| Platform value | Type, default | Carried as | Effect |
+|---|---|---|---|
+| `networking.crossTenantLoadBalancer.services` | bool, `false` | `cozystackController.crossTenantLoadBalancer.enabled` on the cozystack-controller component | runs the Part A reconciler; the attachment controller labels its Services |
+| `networking.crossTenantLoadBalancer.ccmServices` | bool, `false` | `_cluster.cross-tenant-lb-ccm`, read by `packages/apps/kubernetes/templates/cloud-config.yaml` as `loadBalancer.crossTenantL4: true` for the CCM patch; and `l4LoadBalancer.enabled` on the cozy-proxy Package | Part B: runs the L4 mode, and opts in CCM Services created afterwards |
 
-The CCM switch is platform-wide, not a value of the Kubernetes application,
-so a tenant cannot turn it on for its own cluster. Turning `ccmServices` on
-without `l4LoadBalancer.enabled` makes the opted-in IPs dark; the two live in
-different Packages, so the order is the rollout's (cozy-proxy first, CCM
-second) rather than a render check.
+No application reads a switch, and no kind is named in either. The CCM switch
+is platform-wide, not a value of the Kubernetes application, so a tenant
+cannot turn it on for its own cluster.
+
+`l4LoadBalancer.enabled` is derived from `ccmServices` in the same render, so
+the CCM never opts a Service in on a cluster where cozy-proxy does not run
+the L4 mode, which would make its IP dark. Where the platform emits no
+cozy-proxy Package (isp-hosted, or cozy-proxy disabled), the render fails
+when `ccmServices` is on, naming the missing Package. Both Packages still
+roll out on their own; the CCM patch's ConfigMap and cozy-proxy may reach a
+node a few seconds apart, and a Service created in that window stays dark
+until cozy-proxy syncs.
 
 ## User-facing changes
 
 - Tenants: the public IP of an opted-in Service becomes reachable from every
   tenant. Under Part A the backend sees the client pod; under Part B it sees
   the translating node's join-network address (`100.64.x` on kube-ovn).
-- Admins: the three platform values of Switches. No new CRD or API.
+- Admins: the two platform values of Switches. No new CRD or API.
+- Application authors, third-party catalogs included: set
+  `networking.cozystack.io/cross-tenant: "true"` on the Services an
+  application publishes. Nothing else declares ports.
 - Docs: what each Service type shows as client address, for tenants writing
   allowlists.
 
@@ -414,28 +485,40 @@ second) rather than a render check.
 
 - Default behavior unchanged until the switches are turned on. The Part A
   labels are rendered from the start and grant nothing on their own.
-- Part A: listing or unlisting a kind adds or removes its rule; adding or
-  removing the label on one Service adds or removes the grant to it.
+- Part A: turning `services` on starts the reconciler, which renders one
+  policy per qualifying Service; turning it off stops it and deletes every
+  policy it rendered (found by label). Adding or removing the label on one
+  Service adds or removes the grant to it.
 - Part B, per Service: add the label (no effect), then the annotation; Cilium
   lets go and cozy-proxy programs the IP on its next sync. Connections opened
   through Cilium may be reset once. Rollback: remove the annotation; Cilium takes
   the IP back and cozy-proxy stops programming it at the same time. Removing
   only the label leaves the IP dark, so the runbook always removes the
   annotation.
-- Part B, whole mode: turn `ccmServices` off, remove every annotation, then
-  disable the mode, which deletes the table. Nothing is irreversible.
+- Part B, whole mode: remove every annotation, then turn `ccmServices` off,
+  which also disables the mode and deletes the table. Nothing is irreversible.
 
 ## Security
 
 Part A:
 
-- The grant is the backends of labelled Services on their declared ports, in
-  their own namespaces. A tenant reaching them can also do so by pod IP or
+- The grant is the backends of labelled Services on the ports their
+  EndpointSlices list, in their own namespaces. A tenant reaching them can also do so by pod IP or
   ClusterIP on those ports: the same exposure the ancestor ingress rule already
   accepts, on ports that are public anyway.
-- Services with a source restriction are not labelled (#87). Without that
-  condition, the rule would let every tenant through a restriction that Cilium's
-  socket LB already does not apply to in-cluster clients.
+- A Service with `loadBalancerSourceRanges` gets no policy, whoever set the
+  label (#87). Without that condition, the rule would let every tenant through
+  a restriction that Cilium's socket LB already does not apply to in-cluster
+  clients.
+- The label is set by platform charts, CRs and controllers only. Tenant roles
+  grant no `create`, `update` or `patch` on Services
+  (`packages/system/cozystack-basics/templates/clusterroles.yaml`), and an
+  attachment's Service is rendered by the platform's controller.
+- Each policy selects every endpoint with `enableDefaultDeny` off, so it only
+  adds an allow; it never puts a pod into default-deny that had none.
+- New RBAC for cozystack-controller: manage
+  `ciliumclusterwidenetworkpolicies`; it already watches Services and
+  EndpointSlices for attachments.
 
 Part B:
 
@@ -463,8 +546,13 @@ Part B:
 
 ## Failure and edge cases
 
-- Part A, label on a Service whose selector matches no pod → the rule grants
-  nothing.
+- Part A, label on a Service whose selector matches no pod → its
+  EndpointSlices list no port; the reconciler renders no policy until they do.
+- Part A, Service deleted, unlabelled or given source ranges → its policy is
+  deleted on the next reconcile; a controller restart sweeps leftovers.
+- Part A, cozyplane networking variant → Cilium policies are applied but not
+  enforced there, so the policy changes nothing, as for every other Cilium
+  policy of the platform.
 - Part B, announcer moved by MetalLB → the new announcer programs the DNAT after
   its `ServiceL2Status` appears; in-flight connections are lost, as with any L2
   failover. Lab: one failed probe out of about 110 at a 0.5 s interval.
@@ -491,20 +579,25 @@ Part B:
 
 ## Testing
 
-- Part A: chart unit tests, per row of the table, that the label (or the CR
-  or values field that carries it) is rendered when the Service is published
-  and absent when `sourceRanges` is set; a unit test of the tenant chart that
-  renders one rule per listed kind with its ports, and none by default.
-- Part A, e2e per kind of the table: the application is published in one
-  tenant, the test asserts that every published Service carries the label, then
-  opens a connection from another tenant to the public IP on each declared
-  port. For the rows that go through an operator or a nested chart (mariadb
-  in both modes, mongodb replicaset, kafka bootstrap and brokers, nats,
-  qdrant, openbao with and without HA) the label assertion is the only check
-  that it reaches the Service, which is what failed for rabbitmq. The
-  connection catches drift between the tenant chart's port map and the
-  application's backend ports. Plus a refused connection to a non-labelled pod
-  of the same tenant.
+- Part A, reconciler: unit tests with fake clients, on Services and
+  EndpointSlices built in the test, naming no application. A labelled Service
+  with a selector gets one policy with its EndpointSlice ports, named ports
+  resolved and protocols kept; none for a selectorless Service, a VM mode
+  Service, one with source ranges, or with the switch off; a policy is
+  deleted when its Service goes, loses the label or gains source ranges, and
+  swept on startup.
+- Part A, endpoint attachments: a unit test of the attachment controller that
+  the rendered Service carries the label without `method` and not with it.
+- Part A, in each application's own e2e, where it lives: published, every
+  published Service carries the label, and a connection from another tenant
+  to the public IP succeeds on each declared port. For the rows that go
+  through an operator or a nested chart (mariadb in both modes, mongodb
+  replicaset, kafka bootstrap and brokers, nats, qdrant, openbao with and
+  without HA) the label assertion is the only check that it reaches the
+  Service, which is what failed for rabbitmq. One platform e2e on a generic
+  Deployment behind a labelled `LoadBalancer` Service, and behind an endpoint
+  attachment, checks the cross-tenant connection and a refused connection to
+  a non-labelled pod of the same tenant.
 - rabbitmq, before its row is filled: a metadata-only `override.service` on a
   published `RabbitmqCluster`, checked for NodePort churn over several operator
   reconciles.
@@ -535,13 +628,13 @@ Part B:
 
 ## Rollout
 
-1. Part A: the labels and the tenant chart's rules, all off; then kinds are
-   listed in `crossTenantLoadBalancer.kinds`; rabbitmq once its route is
-   verified.
+1. Part A: the reconciler, off; the labels, application by application,
+   each with its e2e; then `crossTenantLoadBalancer.services`; rabbitmq once
+   its route is verified.
 2. Part B: cozy-proxy release with the mode off by default; then the CCM patch
-   and, if one is added, the admission guard; then `l4LoadBalancer.enabled`,
-   then `ccmServices` for new Services, and the runbook step for existing
-   ones with eTP `Local`, per Service.
+   and, if one is added, the admission guard; then `ccmServices`, which
+   turns on the L4 mode with it, for new Services, and the runbook step for
+   existing ones with eTP `Local`, per Service.
 
 Each step can be rolled back on its own.
 
@@ -555,8 +648,9 @@ Each step can be rolled back on its own.
 3. **Admission guard.** Should Cozystack ship a guard on CCM Services, and in
    which package?
 4. **Gateway public IPs.** Once databases and HTTP move behind a Cilium Gateway,
-   is the Gateway's public IP reachable across tenants? Part A's rule targets
-   the per-release Services and would need its own counterpart there.
+   is the Gateway's public IP reachable across tenants? The Gateway's own
+   Service could carry Part A's label, but its backends are the Gateway's
+   proxies, not the applications, so the grant would differ in kind.
 
 ## Alternatives considered
 
@@ -568,6 +662,20 @@ Each step can be rolled back on its own.
   favor of Part A, following review.
 - **Allow `cluster` in the tenant egress policy.** Removes tenant isolation;
   rejected.
+- **One rule per kind in the tenant egress policy, with a kind-to-ports map in
+  the tenant chart.** The previous version of Part A. It makes kind names an
+  API (label values, a platform value, a `_cluster` key) and restates every
+  application's backend ports outside its package, against principle 1 of
+  cozystack/community#140; a third-party kind could not opt in without editing
+  the platform. Rejected in favor of the generic label and the EndpointSlice
+  ports.
+- **One static `toServices` rule on the generic label, without `toPorts`.**
+  No controller, but it grants every port of the backends, metrics and
+  replication ports included. Rejected.
+- **Every `LoadBalancer` Service with a selector, no label.** Needs no chart
+  change and covers rabbitmq, but leaves no way for an application to publish
+  a Service without granting other tenants. Rejected; the label keeps that
+  decision in the application.
 
 ### For CCM Services
 
