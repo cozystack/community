@@ -52,7 +52,7 @@
 | Kubernetes | 1.26+ | Yes |
 | Linux kernel (cgroup v2 IO controller) | 5.14+ | Yes (6.x) |
 | Container runtime with NRI | containerd 1.7+ or CRI-O 1.26+ | Yes (containerd 2.x) |
-| Filesystem with cgroup-writeback (for buffered writes) | ext4/xfs/btrfs/f2fs, ext4 not `data=journal` | Confirm LINSTOR `fsType` (CSI default ext4) |
+| Filesystem with cgroup-writeback (for buffered writes) | ext4/xfs/btrfs/f2fs, ext4 not `data=journal` | ext4, verified: cozystack `local`/`replicated` SCs set no `fsType`, and linstor-csi v1.13.2 defaults to ext4 (`data=ordered`, not `data=journal`) |
 
 ### Problem
 
