@@ -28,7 +28,7 @@ None yet.
 
 Nothing inside the platform uses that ingress:
 
-- Workers dial `https://<release>.<namespace>.svc:6443`, resolved through `extraHostEntries` to the Service's ClusterIP (`packages/apps/kubernetes-nodes/templates/_talosconfigtemplate.tpl`).
+- Workers dial `https://<release>.<namespace>.svc:6443`, pinned through `extraHostEntries` (`packages/apps/kubernetes-nodes/templates/_talosconfigtemplate.tpl`), and tenant Cilium uses the same name. The address behind it is resolved per substrate by each pool's `talos-reconcile` Job: the Service's ClusterIP on kubevirt; the Service's load-balancer address on proxmox, where the chart already makes the Service a `LoadBalancer` because a ClusterIP is unroutable from a Proxmox VM; and in a VPC (`network.name`), the VIP the VPC resolver gives the Service, which is also the control plane's advertise address. No worker uses the ingress hostname on any substrate.
 - Cluster API, the addon HelmReleases, the KubeVirt cloud provider, the CSI driver and the chart's Jobs use the `super-admin.svc` kubeconfig, which names the Service.
 
 Three things do depend on it:
@@ -139,7 +139,15 @@ The hook reads nothing back from the cluster. The prototype did, and review foun
 
 ### 5. Guards
 
-- `substrate: proxmox` accepts only `Proxied`. Its workers are VMs outside the cluster and bootstrap against the published Service, and the control-plane provider refuses to change the endpoint of a `ProxmoxCluster` that already has one.
+Each substrate accepts the values under which the address behind the workers' name still exists:
+
+| substrate | `Proxied` | `None` |
+|---|---|---|
+| kubevirt | yes | yes: workers dial the ClusterIP, which exists either way |
+| VPC (`network.name`) | yes | yes: workers dial the VPC VIP; this is the fully private cluster, reachable from the VPC and the VPCs peered with it |
+| proxmox | yes | refused |
+
+- `substrate: proxmox` accepts only `Proxied`. Its workers never used the ingress, they dial the Service's load-balancer address, so `None` would not cut them off as such; but the control-plane provider takes the endpoint from the ingress hostname and refuses to change the endpoint of a `ProxmoxCluster` that already has one ("provisioned with a mismatching host"), so dropping the ingress on a running proxmox cluster leaves its `KamajiControlPlane` unreconciled. Lifting this needs the endpoint question settled for proxmox first.
 - An unknown `exposeMethod` is refused by the schema.
 
 ### 6. Changing a running cluster
@@ -165,7 +173,7 @@ New API fields do not reach released lines, so this ships with a minor.
 
 - **The change removes a publication and adds none.**
 - **`certSANs` is a new tenant-supplied input.** The names go into a certificate signed by that tenant cluster's own CA, which only that cluster's clients trust. A tenant cannot obtain a certificate another tenant's clients would accept.
-- **No tenant-set Service annotations.** The prototype passed them through to pick a load-balancer pool. That let a tenant name any backend pool directly, outside the claim model and whatever admission a platform puts on it.
+- **No tenant-set Service annotations.** The prototype passed them through to pick a load-balancer pool. That let a tenant name any backend pool, pin any address or share another tenant's IP (`allow-shared-ip`) wherever the address driver's admission policy is not installed. Where it is installed, that policy reserves the pool, address and sharing keys to the driver in every tenant namespace, and Kamaji's service account is not on its allowlist, so the same keys would make Kamaji's Service write fail and stall the control plane. With this proposal the chart sets no Service annotation from tenant input; `sdn.cozystack.io/vpc` stays owned by `network.name`.
 - **`None` is not an access control.** Whatever can reach the Service inside the management cluster still can, subject to the tenant's network policies.
 - No new RBAC, no new secrets.
 
@@ -175,6 +183,7 @@ New API fields do not reach released lines, so this ships with a minor.
 - A `certSANs` entry with a port → the render fails.
 - `None` with no `host` and no attachment → the cluster works and is reachable from inside the tenant only. This is the intended fully private cluster.
 - An attachment whose address is not in `certSANs` → reachable, TLS verification fails. The user guide names the fix; nothing detects it.
+- An attachment on the apiserver Service of a VPC cluster → the address is reachable from the VPC only when the VPC's gateway admits LoadBalancer traffic (`gateway.ingressLoadBalancer` on the VPC application). Whether cozyplane attaches a VIP to a Service that is also a `LoadBalancer` is not verified; the e2e run has to cover it before attachments on VPC clusters are documented.
 - A pool reconcile between two control-plane upgrades → the list keeps the declared names and gains the ClusterIP.
 - Two pools appending at once → the ClusterIP can appear twice, which does not change what the certificate covers; the next control-plane upgrade resets the list.
 - The endpoint recorded on the Cluster API `Cluster` object → set when the cluster is created. Whether it follows the provider when the endpoint moves on a running cluster is not verified. Every platform consumer uses the `super-admin.svc` kubeconfig, so a stale value there would be cosmetic, and the e2e run has to confirm that.
