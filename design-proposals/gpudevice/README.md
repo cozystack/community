@@ -22,6 +22,7 @@ NVIDIA's vGPU stack changes quickly. Within the last few releases the driver bra
 
 ## Decisions
 
+- [0024. A class budget is a reservation inside its tenant's total](./decisions/0024-a-class-budget-is-a-reservation-inside-its-tenants-total.md)
 - [0021. Holding a GPU for a stopped VM stays with `GPUClaim`, since KubeVirt VEP 344 was closed as not planned](./decisions/0021-holding-stays-with-gpuclaim-without-vm-scoped-claims.md)
 - [0020. A `GPUClass` toleration has no `tolerationSeconds`](./decisions/0020-a-gpuclass-toleration-has-no-tolerationseconds.md)
 - [0019. GPU usage carries the class a VM was admitted with, so classes may share a resource name](./decisions/0019-gpu-usage-names-the-admitted-class.md)
@@ -219,6 +220,8 @@ A pool states no mode of its own: its entry names the class, and the class's `mo
 ### 5. Budgets
 
 A tenant's GPU budget is declared in `resourceQuotas`, per class as `<class>.gpuclass.cozystack.io/devices: <count>` and over every class as `gpuclass.cozystack.io/devices: <count>`, each vGPU counting as one. These keys are not resource names a pod requests, so they are not rendered into the namespace `ResourceQuota`, and a tenant with only GPU keys gets no `ResourceQuota` or `LimitRange`. That is a change to the tenant chart, which today renders both for any `resourceQuotas` key.
+
+A class budget is a reservation inside the same tenant's total, and units of a class without a budget of its own come from what the total has left. A write that sets a first total below the tenant's own class budgets, or adds or raises one of them so that they exceed the total after the write, is refused; any other write is not refused for that excess, including one that lowers an existing total below them ([0024](./decisions/0024-a-class-budget-is-a-reservation-inside-its-tenants-total.md)).
 
 GPU keys follow the same hierarchical pool rules as every other key, and #48 is what checks them, so tenants learn one rule and do not migrate when #48 ships: a `vm-instance` reserves `count` units of its class for each class entry, a `kubernetes-nodes` pool reserves `count` times `maxReplicas`, both evaluated from the defaulted values, and each also reserves the sum under the key without a class prefix. A write that would take a pool over a declared GPU key is refused when it is made, with a message naming the pool, the key, the limit and what is already reserved. A stopped VM keeps counting, as its CPU and memory do under #48: the budget limits what is declared, and the usage records (section 7) show what runs. A tenant with no GPU key anywhere above it is limited only by capacity, and for vGPU classes by its entitlement (section 6).
 
