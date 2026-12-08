@@ -181,7 +181,7 @@ CDI mounts the source in one pod and the new target in another; kubelet stages e
 | Rotation | `set` again: cozystack-api unwraps the KEK with the current wrapping secret and re-wraps it with the new one in one conditional patch. No header changes and no old versions to keep; works with open volumes and during live migration; snapshots and ciphertext backups stay readable |
 | Copies | a clone or snapshot restore under the same key is block-level and carries the header. A copy into another key is a pod-based copy: kubelet opens the source with its key (a plain source needs none), and the target gets a fresh LUKS2 header and volume key under the target key |
 | Lock | the `lock` subresource withholds the Secret from kubelet (it moves to `default.disabled-encryption-key`); open volumes stay open until their pod stops, nothing opens again until `unlock` |
-| Destroy | `delete` locks the key at once and schedules its destruction after a grace period; when it is due, cozystack-controller asks Velero to delete the backups of the tenant's namespace and deletes the Secret. The KEK exists nowhere else, so every volume, snapshot and ciphertext backup under it is closed for good. etcd backups still hold the wrapped KEK and the wrapping secret until they expire, so destruction is final only after the etcd backup retention period |
+| Destroy | `delete` locks the key at once and schedules its destruction after a grace period; when it is due, cozystack-controller deletes the Secret. The KEK exists nowhere else, so every volume, snapshot and ciphertext backup made under it is unreadable for good. Nothing else is deleted: Velero backups follow their own retention. etcd backups still hold the wrapped KEK and the wrapping secret until they expire, so destruction is final only after the etcd backup retention period |
 
 ### The driver part
 
@@ -222,7 +222,7 @@ CDI on plain Piraeus needs one annotation on the encrypted class, `cdi.kubevirt.
 | Velero restore, same cluster | yes | the restore volume is written raw, then opens with the tenant's key once it has a header |
 | Restore into another cluster | only if the tenant's Secret is there | the API never returns the KEK or the salt; open question 1 |
 | Application-level backups (CNPG and other operators) | outside the key | they write plaintext through the application |
-| Any of the above, once the key is destroyed | unreadable | snapshots and ciphertext backups are shredded with the key, and Velero backups of the namespace are deleted |
+| Any of the above, once the key is destroyed | unreadable | snapshots and ciphertext backups made under the key are unreadable once the KEK is destroyed; nothing else is deleted, and Velero backups follow their own retention |
 | Any of the above, after a rotation | readable | the KEK has not changed |
 
 There is no webhook on plain PVCs with a `dataSource`: tenants write only `apps.cozystack.io/*` and get disks through applications and DataVolumes, and a platform-created PVC that restores a snapshot across a key boundary is refused by the driver and stays Pending with an event.
