@@ -2,7 +2,7 @@
 
 - **Number:** `0008`
 - **Date:** `2026-10-20`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0026`](./0026-the-labeler-holds-the-node-label-right.md) (the holder of the node-label right)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99)
