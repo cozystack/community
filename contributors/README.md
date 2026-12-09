@@ -117,7 +117,7 @@ git push -f origin my-feature
 
 **The title follows the same Conventional Commits format as the commit** — it is parsed by CI to apply `kind/*` and `area/*` labels automatically. A non-conventional title, or a scope nobody has mapped yet, lands the PR in `area/uncategorized`, which means a human has to sort it out by hand.
 
-Fill in [the PR template](https://github.com/cozystack/cozystack/blob/main/.github/PULL_REQUEST_TEMPLATE.md): a `## What this PR does` section, the `release-note` block, and the downstream checklist. If you create the PR from the command line, start from the template rather than passing a plain body — `--body` and `--body-file` replace the body wholesale and silently drop its checklists:
+Fill in [the PR template](https://github.com/cozystack/cozystack/blob/main/.github/PULL_REQUEST_TEMPLATE.md): a `## What this PR does` section, the "New checks" section (an entry per check, or "None"), the `release-note` block, and the downstream section. If you create the PR from the command line, start from the template rather than passing a plain body, because `--body` and `--body-file` replace the body wholesale and silently drop its sections and instructions:
 
 ```bash
 cp .github/PULL_REQUEST_TEMPLATE.md /tmp/pr-body.md
@@ -131,9 +131,7 @@ Opening it as a draft is welcome. So is asking for opinions in the community cha
 
 Cozystack is upstream for repositories that are **not** kept in sync with it automatically, and nothing in CI compares the two sides — so a change here can break them silently. The most common case: adding, renaming or removing a package under `packages/apps/` or `packages/extra/` needs a follow-up in [cozystack/website](https://github.com/cozystack/website), whose docs generator works from a hardcoded app list and simply skips anything missing from it.
 
-The full trigger map — which change forces what, and which file to touch — is in [`docs/agents/contributing.md`](https://github.com/cozystack/cozystack/blob/main/docs/agents/contributing.md#downstream-repositories). Walk it against your actual diff, not against your PR title. Tick a repository only after opening the follow-up there and linking it; a ticked box with no link claims work that does not exist. If the follow-up is out of scope, open an issue in that repository instead and link that.
-
-Unsure? Leave the boxes empty and say so in the PR body, so a human decides.
+The full trigger map, which change forces what and which file to touch, is in [`docs/agents/contributing.md`](https://github.com/cozystack/cozystack/blob/main/docs/agents/contributing.md#downstream-repositories). Walk it against your actual diff, not against your PR title. For every repository your change reaches, link a ready pull request there in the downstream section, not a draft; if it reaches none, say why. An issue does not count: it records the intent but ships nothing, and nothing compares the repositories automatically, so the gap stays open until someone notices it. Review reads your pull request and the downstream ones as one set. Search the downstream repository for an open pull request covering your change before opening one, and link it if you find one; a draft counts once it is marked ready. If a pull request has to wait for another or for a release, say so in its body.
 
 ## 9. What happens next
 
