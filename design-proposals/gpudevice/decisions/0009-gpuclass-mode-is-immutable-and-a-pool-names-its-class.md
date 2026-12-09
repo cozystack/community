@@ -28,7 +28,7 @@ Section 1 froze a class's `mode` only while its finalizer was present, that is w
 - A class name stands for one mode for the class's lifetime, so a pool's worker template follows from the class it names.
 - A hoster who created a class in the wrong mode deletes it and creates another, once the class is not in use (section 9).
 - A selector cannot span classes, which section 9 requires.
-- A pool rendered against a class keeps that class's worker image until it renders again, so a hoster who deletes a class does not create another class of the same name in the other mode. Nothing in the platform enforces this; the hoster documentation states it.
+- A pool rendered against a class keeps that class's worker image until it is written again ([0025](./0025-a-worker-pool-keeps-its-class-vendor.md)), so a hoster who deletes a class does not create another class of the same name in the other mode. Nothing in the platform enforces this; the hoster documentation states it.
 
 ## Revisit if
 
