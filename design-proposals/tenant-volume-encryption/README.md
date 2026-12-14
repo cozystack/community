@@ -10,7 +10,7 @@
 
 A tenant admin sets a passphrase or a raw 256-bit key once through the Cozystack API. Every volume the tenant then creates in a tenant-key StorageClass is encrypted under it, in any application that lets the tenant pick a storage class. Volumes open by themselves when a pod starts. The tenant can lock the key, which stops volumes from opening until it is unlocked, and can delete it, which destroys every volume, snapshot and ciphertext backup under it once a grace period has passed. Nobody can read the key back through the API, including the admin who set it.
 
-The key the tenant gives only wraps a random tenant KEK that cozystack-api generates on the first `set` and that never changes. Volumes are opened with the KEK, so rotating the passphrase is a re-wrap in one API call: no header changes, nothing to do on the nodes, and old snapshots and backups stay readable.
+The key the tenant gives only wraps a random tenant KEK that cozystack-api generates on the first `set` and that never changes. cozystack-api derives a wrap key from the passphrase or raw key once, at `set`, and stores only that; the passphrase itself is never stored. Volumes are opened with the KEK, so rotating the passphrase is a re-wrap in one API call: no header changes, nothing to do on the nodes, and old snapshots and backups stay readable.
 
 Encryption happens in the CSI node plugin, LUKS on top of DRBD (or directly on the storage device for classes without DRBD), so the storage only ever holds ciphertext and never sees a tenant key. The driver part stands on its own: the key comes from the PVC's namespace through standard `${pvc.namespace}` node-stage secret templating, and every safety check lives in the driver, so it works on plain Piraeus and can go upstream to linstor-csi. blockstor and LINSTOR do not change. What Cozystack adds on top (the write-only key API, lock and destroy, a DataVolume webhook, the Velero mapping) is convenience. Copies that cross a key boundary (a VM disk from a plain golden image, a clone from another tenant) are CDI host-assisted copies, where kubelet opens each side with its own key.
 
@@ -126,12 +126,12 @@ status:
 | Tenant does | Result |
 |---|---|
 | sets the key again with a new passphrase or raw key | the KEK is re-wrapped in one step; volumes, snapshots and backups keep opening, nothing changes on the nodes |
-| `lock` | the key is withheld from every node: open volumes stay open until their pod stops, nothing opens again; `openVolumes` shows what is still open |
+| `lock` | the key is withheld from every node: open volumes stay open until their pod stops, nothing opens again, and a VM on a tenant-key disk cannot live-migrate; `openVolumes` shows what is still open |
 | `unlock` | volumes open again on their next start; also cancels a pending deletion |
 | `kubectl delete encryptionkey default` while volumes exist | 409 listing the volumes, open volumes, snapshots and ciphertext backups that would be destroyed |
 | same delete with `preconditions.resourceVersion` | the key is locked at once and destroyed after the grace period (7 days by default, up to 30 through `gracePeriodSeconds`); then nothing under it ever opens again |
 | creates a PVC before setting a key | the volume is created, the pod waits in `ContainerCreating` with a kubelet event until the key is set; nothing is formatted without the key |
-| restarts a pod, reboots a node, live-migrates a VM | volume opens again without anyone typing anything |
+| restarts a pod, reboots a node, live-migrates a VM | volume opens again without anyone typing anything, unless the key is locked |
 | creates a VM disk from a golden image | CDI copies the image into a new volume under the tenant's key; the DataVolume shows copy progress and the VM starts on a ready volume |
 | clones a disk from another tenant | allowed when the other tenant grants the usual CDI clone permission (`datavolumes/source` in its namespace); CDI copies the data, and it lands under the cloning tenant's key |
 | restores a snapshot from another tenant directly | refused by a webhook with a message: restore it in the source namespace first, then clone the volume |
@@ -143,7 +143,7 @@ A child tenant has its own namespace and its own key. A tenant Kubernetes cluste
 ```mermaid
 flowchart LR
   admin[Tenant admin] -- "encryptionkeys/default/set" --> api[cozystack-api]
-  api -- "writes, never returns" --> sec[("Secret default.encryption-key<br/>wrapped KEK, salt, wrapping secret<br/>tenant namespace")]
+  api -- "writes, never returns" --> sec[("Secret default.encryption-key<br/>wrapped KEK, wrap key<br/>tenant namespace")]
   pvc["PVC in tenant-acme<br/>class replicated-tenant-key"] --> prov["external-provisioner<br/>PV names tenant-acme/default.encryption-key"]
   prov --> bs["LINSTOR or blockstor<br/>plain DRBD resource"]
   kubelet[kubelet on the attach node] -- "node authorizer" --> sec
@@ -153,7 +153,7 @@ flowchart LR
   drbd -- "ciphertext" --> r2[("replica")]
 ```
 
-external-provisioner fills `${pvc.namespace}` from the PVC it provisions and writes the Secret reference into the PV, which tenants cannot edit. On attach, kubelet reads that Secret through the node authorizer, which only allows Secrets named by volumes of pods scheduled to that node, and passes its data to `NodeStageVolume`. The node plugin derives the wrap key, unwraps the KEK, opens LUKS2 on the DRBD device with it and stages the mapper instead of `/dev/drbdX`, then discards the KEK. DRBD below it sees only ciphertext, so replication, resync, diskless attach and node replacement need no key. This is the same split Ceph-CSI uses (dm-crypt above krbd in the node plugin), and Longhorn and Trident deliver their LUKS passphrase the same way. A class without DRBD (`layerList: storage`) gets LUKS directly on the storage device, with the same rules.
+external-provisioner fills `${pvc.namespace}` from the PVC it provisions and writes the Secret reference into the PV, which tenants cannot edit. On attach, kubelet reads that Secret through the node authorizer, which only allows Secrets named by volumes of pods scheduled to that node, and passes its data to `NodeStageVolume`. The node plugin unwraps the KEK with the wrap key (one AES-GCM operation, no key derivation on the node), opens LUKS2 on the DRBD device with it and stages the mapper instead of `/dev/drbdX`, then discards the KEK. DRBD below it sees only ciphertext, so replication, resync, diskless attach and node replacement need no key. This is the same split Ceph-CSI uses (dm-crypt above krbd in the node plugin), and Longhorn and Trident deliver their LUKS passphrase the same way. A class without DRBD (`layerList: storage`) gets LUKS directly on the storage device, with the same rules.
 
 A copy into another key is a regular CDI host-assisted copy:
 
@@ -175,13 +175,13 @@ CDI mounts the source in one pod and the new target in another; kubelet stages e
 | | How it works |
 |---|---|
 | KEK | 32 random bytes generated by cozystack-api on the first `set`, with an opaque stable `kek-id`. It never changes for the life of the key; only destroying the key ends it |
-| Wrapping | the tenant's passphrase or raw 256-bit key only wraps the KEK: AES-256-GCM, nonce-prefixed. The wrap key is Argon2id(passphrase, salt) for a passphrase, with parameters fixed in code and recorded in a Secret annotation so they can change later, or HKDF-SHA256(raw key, salt, `cozystack.io/tenant-kek-wrap/v1`) for a raw key |
-| Secret | one Secret `default.encryption-key` per tenant namespace, written only by cozystack-api; data `kek-id`, `wrapped-kek`, `salt` (32 random bytes as base64 text, since kubelet passes Secret data as UTF-8 strings), `wrap` (`passphrase` or `raw-key`) and exactly one of `passphrase` or `raw-key` |
+| Wrapping | the KEK is wrapped with AES-256-GCM, nonce-prefixed, with the `kek-id` as associated data. cozystack-api derives the wrap key once at `set`: Argon2id(passphrase, salt) with t=3, m=64 MiB, p=4 for a passphrase, or HKDF-SHA256(raw key, salt, `cozystack.io/tenant-kek-wrap/v1`) for a raw key. The passphrase or raw key is then discarded. Nothing memory-hard runs on the nodes, so a node reboot with many tenant-key volumes costs one AES-GCM unwrap per volume |
+| Secret | one Secret `default.encryption-key` per tenant namespace, written only by cozystack-api; data exactly `kek-id`, `salt` (32 random bytes as base64 text, since kubelet passes Secret data as UTF-8 strings), `wrap` (`passphrase` or `raw-key`, how the wrap key was derived), `wrap-key` (base64) and `wrapped-kek`. It carries `velero.io/exclude-from-backup: "true"`, so no Velero backup ever holds key material |
 | Volume | each volume has its own random LUKS2 volume key and exactly one keyslot, opened with the KEK as a key file. The KEK is high-entropy, so the keyslot uses pbkdf2 with minimum iterations and staging stays fast |
-| Rotation | `set` again: cozystack-api unwraps the KEK with the current wrapping secret and re-wraps it with the new one in one conditional patch. No header changes and no old versions to keep; works with open volumes and during live migration; snapshots and ciphertext backups stay readable |
+| Rotation | `set` again: cozystack-api derives the wrap key again with the stored salt; if it matches the stored one, nothing happens. Otherwise it unwraps the KEK with the stored wrap key, picks a new salt, derives the new wrap key and re-wraps, in one conditional patch. No header changes and no old versions to keep; works with open volumes and during live migration; snapshots and ciphertext backups stay readable |
 | Copies | a clone or snapshot restore under the same key is block-level and carries the header. A copy into another key is a pod-based copy: kubelet opens the source with its key (a plain source needs none), and the target gets a fresh LUKS2 header and volume key under the target key |
 | Lock | the `lock` subresource withholds the Secret from kubelet (it moves to `default.disabled-encryption-key`); open volumes stay open until their pod stops, nothing opens again until `unlock` |
-| Destroy | `delete` locks the key at once and schedules its destruction after a grace period; when it is due, cozystack-controller deletes the Secret. The KEK exists nowhere else, so every volume, snapshot and ciphertext backup made under it is unreadable for good. Nothing else is deleted: Velero backups follow their own retention. etcd backups still hold the wrapped KEK and the wrapping secret until they expire, so destruction is final only after the etcd backup retention period |
+| Destroy | `delete` locks the key at once and schedules its destruction after a grace period; when it is due, cozystack-controller deletes the Secret. The KEK exists nowhere else, so every volume, snapshot and ciphertext backup made under it is unreadable for good. Nothing else is deleted: Velero backups follow their own retention. etcd backups still hold the wrapped KEK and the wrap key until they expire, so destruction is final only after the etcd backup retention period |
 
 ### The driver part
 
@@ -196,7 +196,7 @@ Nothing in blockstor or LINSTOR changes, and cozystack/blockstor#365, in either 
 
 The check that keeps keys apart runs in `CreateVolume` whenever a volume has a content source. Each volume records its encryption mode and key namespace when it is created, and clones inherit them. If the source and the target disagree (a tenant key into a plain class, a plain volume into a tenant-key class, or a key namespace other than the target's), `CreateVolume` refuses with a message that points at a pod-based copy: CDI, or a volume populator. The one exception is the raw class used for ciphertext backups, which never opens LUKS. A missing or locked Secret is a kubelet event on the pod, by design: whoever owns the namespace owns the key.
 
-The node plugin records a Kubernetes Event on the PVC each time it opens the volume (`TenantKeyVolumeOpened`, with the node and the `kek-id`, never key material) and each time it closes it, so a tenant has a usage trail per volume.
+The node plugin records a Kubernetes Event on the PVC each time it opens the volume (`TenantKeyVolumeOpened`, with the node and the `kek-id`, never key material) and each time it closes it, so a tenant has a usage trail per volume. Events expire after the API server's event TTL (one hour by default), so a durable trail needs an event exporter; the guide says so.
 
 Without Cozystack, on plain Piraeus:
 
@@ -218,9 +218,9 @@ CDI on plain Piraeus needs one annotation on the encrypted class, `cdi.kubevirt.
 | Clone from tenant A into tenant B | yes, with A's consent | consent is CDI's clone authorization: B needs `datavolumes/source` in A's namespace; CDI copies A's opened volume into B's |
 | Clone from a tenant-key volume into a plain class | only if the target class allows it | refused by the webhook by default, since it removes the encryption; with an explicit option on the target class it becomes a CDI copy |
 | Snapshot restore across a key boundary | no, in one step | the webhook rejects it with a message pointing at the two-step path (restore in the source namespace, then clone). Forcing a copy does not help here: CDI would first restore the snapshot into a temporary PVC of whichever class of that driver comes first alphabetically (`planner.go:843-861`). The driver refuses it anyway |
-| Velero backup | yes, as ciphertext | cozystack-controller maps every tenant-key class to a raw-ciphertext class of the same driver in Velero's node-agent `backupPVC` configuration, so the operator cannot forget one. That class stages without opening LUKS (`blockstor.cozystack.io/encryption: raw-ciphertext`), and the data mover mounts it read-only where it can; a writer on that class could destroy the ciphertext. The backup is useless without the tenant's Secret. Filesystem volumes cannot be backed up this way |
+| Velero backup | yes, as ciphertext | cozystack-controller maps every tenant-key class to a raw-ciphertext class of the same driver in Velero's node-agent `backupPVC` configuration, so the operator cannot forget one. That class stages without opening LUKS (`blockstor.cozystack.io/encryption: raw-ciphertext`), and the data mover mounts it read-only where it can; a writer on that class could destroy the ciphertext. The key Secrets are excluded from Velero backups, so a namespace backup holds ciphertext and no key. Filesystem volumes cannot be backed up this way |
 | Velero restore, same cluster | yes | the restore volume is written raw, then opens with the tenant's key once it has a header |
-| Restore into another cluster | only if the tenant's Secret is there | the API never returns the KEK or the salt; open question 1 |
+| Restore into another cluster, or after the tenant was deleted | no key, until a wrapped-KEK export exists | the Secret is not in any Velero backup and the API never returns the KEK or the wrap key; open question 1 |
 | Application-level backups (CNPG and other operators) | outside the key | they write plaintext through the application |
 | Any of the above, once the key is destroyed | unreadable | snapshots and ciphertext backups made under the key are unreadable once the KEK is destroyed; nothing else is deleted, and Velero backups follow their own retention |
 | Any of the above, after a rotation | readable | the KEK has not changed |
@@ -234,7 +234,9 @@ CDI and Velero create some volumes through a PVC in another namespace (the sourc
 - New `core.cozystack.io/v1alpha1` resources `encryptionkeys` (get, list, delete) and its subresources `set`, `lock` and `unlock`, kinds `EncryptionKey`, `EncryptionKeyList`, `EncryptionKeyRequest` (Appendix A).
 - No application API changes. Tenants opt in by picking a tenant-key class; the console's StorageClass picker marks those classes and tells a tenant without a key to set one first.
 - Platform administrators create tenant-key classes with the driver's parameter and the `encryption.cozystack.io/mode` label (example above; other backends in Appendix E).
-- Refusals carry a stable `details.causes[].reason` (Appendix A), so API layers built on top can translate them.
+- Refusals carry a stable reason (Appendix A), in `details.causes[].reason` for the API and the webhook and at the start of the message for the driver, so API layers built on top can translate them.
+- Capacity, in the operator guide: a tenant-key VM disk made from a golden image is a full copy and costs its full size on every replica, where a plain clone was thin. dm-crypt runs with `allow_discards`, so `fstrim` in the guest gives free space back.
+- The tenant guide states that deleting a tenant is an immediate crypto-shred: the namespace and its key Secret go at once, with no grace period, no 409 and no counts. This is accepted; the guarded path is deleting the key.
 
 | Component | Change |
 |---|---|
@@ -263,12 +265,14 @@ What the platform promises:
 - A copy across keys never shares a volume key with its source.
 - Replication, diskless attach and the replicas on disk carry ciphertext only.
 - Rotation never makes data unreadable, and destruction cannot be undone once the grace period and the etcd backup retention period have passed.
+- The passphrase and the raw key are never stored, so a reused passphrase does not leak from etcd or its backups.
 
 What it does not promise, and the user guide says so:
 
-- While the key exists, platform administrators, anyone with etcd access and anyone with an etcd backup can read the wrapping secret and therefore the data. Crypto-shredding holds once the Secret is gone from all of them, etcd backups included. The operator guide requires a documented etcd backup retention period, and the tenant guide states it.
-- `status.setBy` records the authenticated caller. An integrator that calls the API with its own ServiceAccount shows up as that ServiceAccount and keeps its own audit trail; there is no on-behalf-of field.
-- Root on a node with an open volume can read it; the volume key is in that node's kernel while the volume is staged. A lock or a delete does not close volumes that are open, and `openVolumes` shows how many there are.
+- While the key exists, platform administrators, anyone with etcd access and anyone with an etcd backup can read the wrap key and therefore the data. Crypto-shredding holds once the Secret is gone from all of them, etcd backups included. The operator guide requires a documented etcd backup retention period, and the tenant guide states it.
+- `status.setBy` records the authenticated caller. An integrator that calls the API with its own ServiceAccount shows up as that ServiceAccount and keeps its own audit trail; there is no on-behalf-of field. An integrator that wants the end user recorded can call with impersonation.
+- Root on a node that runs even one tenant-key volume can fetch the Secret with kubelet's credentials, and so the KEK, which opens every volume, snapshot and ciphertext backup of that tenant on any replica. A lock or a delete does not close volumes that are open, and `openVolumes` shows how many there are.
+- Rotation does not revoke anything. Whoever once read the Secret or an etcd backup keeps a working KEK after any number of rotations. Recovering from a KEK compromise means a new key and a copy of every volume under it; with one key per tenant that path does not exist today, and the only way out is to destroy the key and everything under it. This is accepted for now. Each volume records the `kek-id` it was formatted with, which leaves room for a second KEK generation later.
 - dm-crypt runs with `allow_discards`, so the storage operator can see which blocks are free. The data is what is protected, not the usage pattern.
 - A copy across keys moves plaintext between CDI's pods, inside CDI's TLS connection, not as ciphertext.
 - Ciphertext backups are shredded with the key; application-level backups are not covered at all.
@@ -284,13 +288,17 @@ What it does not promise, and the user guide says so:
 - cozystack-controller down: counts and scheduled destruction stop; existing volumes are not affected. lineage-controller-webhook down: DataVolumes in scope of the webhook cannot be created.
 - Key deleted while volumes are open: they keep working until unstaged, then do not open again. `unlock` before the grace period ends cancels the deletion; after it, setting the same passphrase again creates a new KEK and old volumes stay closed.
 - etcd restored to a point before a rotation: the Secret comes back with the older wrapping of the same KEK, and volumes keep opening with the older passphrase.
+- Key locked during a node drain: a live-migration target cannot stage, so a drain with `LiveMigrate` eviction blocks on those VMs, and a VM evicted anyway does not start again until the key is unlocked. The operator guide tells operators to check `state` and `openVolumes` of the keys involved before draining.
+- Tenant deleted: its namespace goes, and the key Secret with it, at once. Every volume, snapshot and ciphertext backup under the key is unreadable from that moment.
+- Secret without `wrap-key` (an older draft shape): the stage is refused before the device is touched, nothing is formatted.
 - Tenant-key class deleted while volumes use it: volumes keep opening (the PV carries the Secret reference); expansion and new clones stop, as for any deleted class.
 
 ## Testing
 
 - Unit: the registry (set with passphrase and raw key, rotation re-wrapping the same KEK, `kmsRef` refused, lock, unlock, scheduled delete, preconditions, dry run, the stable causes, nothing secret in an answer); the driver layer with a fake backend; the LUKS state machine against a fake cryptsetup and blkid (format rules, mapper checks, KEK unwrap, header size); class validation and the `CreateVolume` refusals across a key boundary; every CDI and Velero resolution mismatch; the webhook (which clones it marks as copies, which it rejects, warnings, `tenant-root`).
 - helm-unittest: tenant RBAC, the linstor package, the webhook configuration, the Velero mapping.
-- E2E on the blockstor lane: two tenants with keys, each PV naming its own Secret, ciphertext on DRBD and every replica, a class without DRBD, a PVC created before the key, reboot and restart, resync and diskless attach without a key, rotation with open volumes and an older snapshot still restorable, lock and unlock, scheduled deletion, same-namespace restore at the same size, a CDI copy from a golden image and across tenants with and without CDI authorization, a same-key clone staying `csi-clone`, a snapshot restore across keys rejected by the webhook, a Velero backup and restore, live migration.
+- E2E on the blockstor lane: two tenants with keys, each PV naming its own Secret, ciphertext on DRBD and every replica, a class without DRBD, a PVC created before the key, reboot and restart, resync and diskless attach without a key, rotation with open volumes and an older snapshot still restorable, lock and unlock, scheduled deletion, same-namespace restore at the same size, a CDI copy from a golden image and across tenants with and without CDI authorization, a same-key clone staying `csi-clone`, a snapshot restore across keys rejected by the webhook, a Velero backup and restore, a Velero namespace backup of a tenant with a key containing neither key Secret, live migration.
+- Pending on the stand: a short fio comparison between `replicated` and `replicated-tenant-key` (4k random read and write IOPS and latency, sequential throughput), so operators can decide which workloads to move, and a stage storm (many tenant-key volumes on one node reboot).
 
 Validated on a test stand with the first draft of the driver and API: ciphertext on every replica and over diskless attach, node plugin and satellite restarts with open volumes, a new replica resyncing without a key, online expansion of filesystem and block volumes, same-key snapshots and clones, CDI copies through the webhook, lock, unlock and scheduled deletion, and live migration of a VM with dual-primary DRBD and LUKS open on both nodes, with data intact. The stand also produced the fixes listed above: the driver's own class parameter, the property prefix, the salt as text, the 32 MiB header and the size rules, a writable `/run/cryptsetup`, `tenant-root` in the webhook and the Velero mapping. The KEK model is re-tested on the same lanes.
 
@@ -299,7 +307,7 @@ Validated on a test stand with the first draft of the driver and API: ciphertext
 1. blockstor-csi with node-plugin LUKS, the KEK model and the `CreateVolume` checks, shipped by the linstor package in place of linstor-csi.
 2. cozystack-api resources and the picker, cozystack-controller drivers, tenant RBAC. Inert until an administrator creates a tenant-key class.
 3. The DataVolume webhook; CDI and Velero namespace resolution; the Velero mapping. All before tenant-key classes are offered for VM disks with golden images and backups.
-4. User guide on cozystack.io, including what the platform can still read and the etcd backup retention rule, and an administrator page with the example class.
+4. User guide on cozystack.io, including what the platform can still read, the etcd backup retention rule, tenant deletion as an immediate crypto-shred, and the event TTL; an operator guide with the example class, capacity of tenant-key copies, and locked keys during drains.
 5. Later: console form for `set`, `kmsRef`, other backend drivers when a user needs them, the driver part offered upstream to piraeus linstor-csi.
 
 ### Future work
@@ -310,7 +318,7 @@ A key in the tenant's own KMS (`kmsRef`) would wrap the KEK with a key the platf
 
 ## Open questions
 
-1. Backups: ciphertext through the raw class (shredded with the key; restore into another cluster needs a way to carry the wrapped KEK and salt), or plaintext with the key handed to Velero (works anywhere, not shredded, every tenant's key passes through `cozy-velero`). Proposed: ciphertext, and a separate decision on whether the API may export the wrapped KEK for disaster recovery.
+1. Backups: ciphertext through the raw class (shredded with the key; the key Secrets are excluded from backups, so restoring a tenant into another cluster, or after the tenant was deleted, has no key at all until a wrapped-KEK export exists), or plaintext with the key handed to Velero (works anywhere, not shredded, every tenant's key passes through `cozy-velero`). Proposed: ciphertext, and a separate decision on whether the API may export the wrapped KEK for disaster recovery.
 2. Provisioner name: keep `linstor.csi.linbit.com` or register the fork under its own name. Proposed: keep it in the first release, so existing PVs and classes move over unchanged.
 3. Where the driver changes live. Proposed: the separate `cozystack/blockstor-csi` repository now, with changes kept in the node plugin and in separate files, and offered upstream to piraeus linstor-csi.
 4. A second backend driver: is the cluster-wide Secret read of Ceph-CSI and Portworx acceptable? Proposed: yes for Ceph with a documented warning; Portworx waits for a user who needs it, since it also needs a webhook.
@@ -350,13 +358,16 @@ All objects are namespaced in `core.cozystack.io/v1alpha1`, served by cozystack-
 - `rawKey`: base64 of exactly 32 bytes;
 - `kmsRef`: reserved for a key in the tenant's own KMS, documented and refused with `KmsNotImplemented`.
 
+A passphrase or raw key out of bounds, or a spec with other than one member set, is a 400 (`KeyMaterialInvalid`).
+
 `set` rules:
 
-- The name must be `default`; otherwise 400.
+- The name must be `default`; otherwise 400 (`NameNotDefault`).
 - The first `set` creates the KEK. A later one re-wraps it with the new passphrase or raw key; switching between the two is allowed.
 - Setting the current passphrase or key again is a no-op. `dryRun` validates without writing.
 - A `set` on a locked key or one pending deletion is a 409; unlock it first.
-- With no tenant-key driver enabled on the platform the answer is 405. A tenant can set its key before any tenant-key class exists.
+- With no tenant-key driver enabled on the platform the answer is 405 (`NoTenantKeyDriver`).
+- A Secret at that name that the API did not write is a 409 (`UnmanagedSecret`). A tenant can set its key before any tenant-key class exists.
 
 `lock` moves the Secret to `default.disabled-encryption-key`, so kubelet no longer finds it; `unlock` moves it back and cancels a pending deletion. `delete` locks the key and records `status.deletionAt`, 7 days ahead by default or up to 30 through `gracePeriodSeconds`; cozystack-controller destroys the key when it is due. While the record counts any volume, or cannot count them, `delete` requires `preconditions.resourceVersion`, so a plain `kubectl delete` never schedules data loss by accident. The 409 lists `volumes`, `openVolumes`, `snapshots` and `ciphertextBackups`. `ciphertextBackups` counts volumes and snapshots in the raw-ciphertext class and the Velero backups the controller knows of; it is best effort, and the guide says so.
 
@@ -366,10 +377,33 @@ Refusals carry one of these stable `details.causes[].reason` values, documented 
 |---|---|
 | `KeyNotSet` | a lock, unlock or delete on a tenant without a key |
 | `KeyLocked` | a `set` on a locked key |
-| `KeyPendingDeletion` | a `set` or `lock` on a key pending deletion |
-| `VolumesOpen` | a delete without confirmation while volumes under the key are counted |
+| `KeyPendingDeletion` | a `set` on a key pending deletion, or a `lock` or `unlock` once its deletion time has passed |
+| `VolumesOpen` | a delete without confirmation while volumes under the key are attached to a node |
+| `KeyInUse` | a delete without confirmation while the key encrypts volumes, snapshots or backups, or before they are counted |
 | `PreconditionFailed` | `preconditions.resourceVersion` does not match |
 | `KmsNotImplemented` | a request with `kmsRef` |
+| `NameNotDefault` | a key named other than `default` (400) |
+| `KeyMaterialInvalid` | a passphrase or raw key out of bounds, or not exactly one member set (400) |
+| `NoTenantKeyDriver` | no tenant-key driver enabled on the platform (405) |
+| `UnmanagedSecret` | a Secret at that name not written by the API (409) |
+
+The DataVolume webhook puts its reason into the admission status, so it reaches whatever created the DataVolume:
+
+| Reason | When |
+|---|---|
+| `SnapshotRestoreAcrossKeys` | a DataVolume restores a snapshot into another key |
+| `TenantKeyToPlainClass` | a clone from a tenant-key volume into a plain class that does not allow it |
+
+The driver starts the message of a `CreateVolume` refusal with its reason, which external-provisioner copies into the PVC's `ProvisioningFailed` event:
+
+| Reason | When |
+|---|---|
+| `KeyBoundary` | a block clone or restore whose source and target differ in encryption mode or key namespace |
+| `SourceEncryptionUnknown` | the driver cannot tell whether the source is encrypted |
+| `EncryptionNotEnabled` | the class asks for a mode this driver does not run |
+| `InvalidTenantKeyClass` | no node-stage Secret, a fixed Secret namespace, or `luks` in the layer list |
+| `UnsupportedAccessMode` | a tenant-key ReadWriteMany filesystem volume, or a raw-ciphertext filesystem volume |
+| `PVCNamespaceMissing` | external-provisioner runs without `--extra-create-metadata` |
 
 | Tier | get, list | set, lock, unlock | delete |
 |---|---|---|---|
@@ -381,9 +415,9 @@ No tenant tier gains any verb on core `secrets` or StorageClasses, and the key S
 
 ## Appendix B. Canonical Secret and drivers
 
-The Secret is `default.encryption-key`, type `cozystack.io/encryption-key`, label `encryption.cozystack.io/key: "true"`. Data keys are in the key model table. Annotations carry the record and the Argon2id parameters: `encryption.cozystack.io/kek-id`, `set-at`, `set-by`, the counts, and `deletion-at` for a key pending deletion.
+The Secret is `default.encryption-key`, type `cozystack.io/encryption-key`, label `encryption.cozystack.io/key: "true"`. Data keys are in the key model table. Both `default.encryption-key` and `default.disabled-encryption-key` carry `velero.io/exclude-from-backup: "true"`; cozystack-api sets it on every write and the controller puts it back if it is removed. Annotations carry the record: `encryption.cozystack.io/kek-id`, `set-at`, `set-by`, the counts, and `deletion-at` for a key pending deletion.
 
-- A rotation is one JSON patch conditional on the resourceVersion read, which replaces `wrapped-kek`, `wrap` and the wrapping secret. cozystack-api unwraps the KEK in memory for that patch only and never returns it.
+- A rotation is one JSON patch conditional on the resourceVersion read, which replaces `salt`, `wrap`, `wrap-key` and `wrapped-kek`. cozystack-api unwraps the KEK in memory for that patch only and never returns it.
 - A Secret at that name not written by the API (no label, wrong type) is never touched: `set` answers 409 and the controller ignores it.
 - A backend that needs another Secret shape gets a projection `default.encryption-key.<driver>`, owned by the canonical Secret so garbage collection removes it with the key. blockstor-csi reads the canonical shape, so on a blockstor cluster there are no projections and cozystack-controller never reads key data.
 
@@ -395,7 +429,7 @@ Full behaviour is in blockstor-csi's [`docs/tenant-key-encryption.md`](https://g
 
 - `CreateVolume` refuses (`InvalidArgument`) a `blockstor.cozystack.io/encryption: tenant-key` class without a node-stage Secret, with a fixed Secret namespace, or with `luks` in the layer list. It needs `--extra-create-metadata` on external-provisioner, which piraeus-operator sets; without it, `FailedPrecondition`. It records the encryption mode and key namespace on the volume under `Aux/tenant-key.cozystack.io/` (blockstor's REST API hides properties whose names contain "encrypt") and adds the 32 MiB LUKS2 header to the backing size.
 - `CreateVolume` with a content source compares the source's recorded mode and key namespace with the target and refuses any mismatch, with a message pointing at a pod-based copy (CDI or a volume populator). The raw class for ciphertext backups is the one exception. A snapshot reports the size the user sees as its `restoreSize`.
-- `NodeStageVolume` derives the wrap key from the Secret, unwraps the KEK, opens the device with it as a key file and checks the header UUID against the one recorded. An existing mapper is reused only if it maps this device. dm-crypt is opened with `allow_discards`. The node plugin needs a writable `/run/cryptsetup` for cryptsetup's locks.
+- `NodeStageVolume` decodes `wrap-key` from the Secret, unwraps the KEK (AES-256-GCM, `kek-id` as associated data), opens the device with it as a key file and checks the header UUID against the one recorded. An existing mapper is reused only if it maps this device. dm-crypt is opened with `allow_discards`. The node plugin needs a writable `/run/cryptsetup` for cryptsetup's locks.
 - A device without a header is formatted (one keyslot, pbkdf2 with minimum iterations) only when the volume is recorded as new, or as a first format that never finished, and blkid finds nothing on it. A volume recorded as formatted or ready whose header is gone is always refused, never formatted again. A plain volume reaching a tenant-key class by mistake is refused, not wiped.
 - Format runs only when no other node holds the volume; otherwise the volume is only opened, which is what a live-migration target needs.
 - An Event on the PVC per open and per close, with the node and `kek-id`.
@@ -428,7 +462,7 @@ The PV's node-stage Secret reference is fixed when the volume is provisioned and
 
 1. For PVCs in an allowlist of platform namespaces (`cozy-public`, `cozy-velero`) and for CDI's clone PVCs, the driver resolves the owner namespace: for CDI from the target PVC (UID equal to the clone's `OwnedByUID` label, `dataSourceRef` a `VolumeCloneSource`, matching `dataSourceNamespace` and class, the `VolumeCloneSource` owned by a DataVolume in the target namespace); for Velero from the owning DataUpload's source or DataDownload's target. Any mismatch fails `CreateVolume` with `FailedPrecondition`, with no fallback. The patched external-provisioner writes the resolved namespace into the PV; it reads no Secrets. A tenant can only be the target of its own clone, so the lookup can only lead back to the tenant that asked.
 2. A namespace hint in a PVC annotation is not safe: CDI and Velero copy the target PVC's annotations, which the tenant writes.
-3. Velero could copy the tenant's Secret into `cozy-velero` (`SecretNames`). Not used: it puts every tenant's wrapped KEK and wrapping secret into the Velero namespace, and the restored PV would point at a copy that is deleted afterwards.
+3. Velero could copy the tenant's Secret into `cozy-velero` (`SecretNames`). Not used: it puts every tenant's wrapped KEK and wrap key into the Velero namespace, and the restored PV would point at a copy that is deleted afterwards.
 
 Kubernetes' `CrossNamespaceVolumeDataSource` (KEP-3294) would make the resolution unnecessary for CDI once it is GA and CDI uses it; today it is alpha and CDI still clones through the source namespace.
 
