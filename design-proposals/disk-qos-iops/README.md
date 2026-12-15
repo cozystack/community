@@ -32,7 +32,7 @@
 
 ### QoS contract and tier immutability
 
-- Parameters `qos.linbit.com/{rbps,wbps}` (bytes/s) and `{riops,wiops}` (ops/s); all optional. `io.max` has no burst and no combined read+write limit, so a single Proxmox `iops`/`mbps_max` does not map 1:1.
+- Parameters `qos.linbit.com/{rbps,wbps}` (bytes/s) and `{riops,wiops}` (ops/s); all optional. `io.max` sets a sustained rate (temporary bursts above it are allowed) and has no combined read+write limit, so a single Proxmox `iops`/`mbps_max` does not map 1:1.
 - A tier is a `StorageClass`, and the app's `storageClass` field is `@immutable` (`self == oldSelf`), so a volume's tier is fixed for its life. Changing a tier means re-provisioning (Design: Changing a limit).
 
 ### Prerequisites
@@ -88,7 +88,7 @@ Phase 0 is two parts:
 ### Changing a limit: tier versus rate
 
 - **Changing the tier** (gold to silver) is a different `StorageClass`, and `storageClass` is `@immutable`: for a managed Postgres this is a full re-provision, a data migration with downtime, not self-service. State this cost to the tenant. For VM disks, [cozystack/cozystack#5521](https://github.com/cozystack/cozystack/issues/5521) is the closest path.
-- **Changing the rate in place** (an operator correcting a ceiling without moving tier) has no CSI path: `StorageClass` `parameters` are immutable, linstor-csi has no `ControllerModifyVolume`, and even with it external-attacher does not re-publish an attached volume's metadata. The source of truth would be the LINSTOR aux property (applied on the next attach, not a same-node restart), the `kubepods` line (node-agent), or pod annotations (nri PR #29). Until one of these ships, in-place rate change is out of scope and the answer is re-provision.
+- **Changing the rate in place** (an operator correcting a ceiling without moving tier) has no CSI path: `StorageClass` `parameters` are immutable, linstor-csi has no `ControllerModifyVolume`, and even with it external-attacher does not re-publish an attached volume's metadata. The source of truth would be the LINSTOR aux property (applied on the next attach, not a same-node restart), the `kubepods` line (node-agent), or pod annotations (nri PR #29; note the annotation applies to every CSI volume of the pod, which fits the single-PVC CNPG layout but not a per-PVC limit for multi-volume pods). Until one of these ships, in-place rate change is out of scope and the answer is re-provision.
 
 ### Multi-volume databases
 
@@ -104,6 +104,7 @@ An unenforced limit must be visible; detection is part of Phase 1.
 
 - **Plugin not applying:** a crash-looping plugin pod stays phase `Running`, and a tainted node without a plugin pod has none, so "non-Running pod" misses both. Use plugin-container readiness, and compare nodes running limited pods against nodes with a ready plugin.
 - **Fail-open cases (plugin v0.1.3):** no device in metadata, a failed `stat`, or an unparsable value are logged and skipped. Surface them.
+- **Containers that stayed unlimited after a plugin outage:** the plugin only acts at `CreateContainer`, so a container started while the plugin was down keeps no limit after the plugin recovers (readiness alone does not catch this). Detection must reconcile the declared limit against the actual `io.max` of the volume's cgroups, not just check that a plugin is ready now.
 - **Fail-closed is weak as a runtime gate.** `CreateContainer` can block a new container, but a plugin transport error/timeout starts it unlimited and it gates only new containers. A node label + `nodeAffinity` gates scheduling, not execution: it does not evict a running pod and does not gate a kubelet container restart after the plugin dies, so a restarted container can come up unlimited. A node-agent would avoid this, if it holds, since its limit sits on `kubepods` independent of container lifecycle.
 
 ## Security
