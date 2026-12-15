@@ -103,6 +103,27 @@ data:
   kek: <base64 of 32 random bytes>
 ```
 
+The KMS source keeps the KEK in the tenant's OpenBao or Vault, encrypted by a transit key. The Secret holds the wrapped KEK and a token allowed only to decrypt with that key:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: default.encryption-key
+  namespace: tenant-acme
+  labels:
+    velero.io/exclude-from-backup: "true"
+stringData:
+  kek-id: acme-2026-12
+  wrapped-kek: "vault:v1:..."              # as the transit API returned it
+  kms-address: https://bao.example.org:8200
+  kms-key: tenant-acme-volumes
+  kms-token: <token with decrypt on that key only>
+  # optional: kms-mount (default transit), kms-namespace, kms-ca (PEM)
+```
+
+Until the companion proposal and #82 land, the operator, or a provider's own layer, puts either Secret in place.
+
 **3. At `CreateVolume` the driver records and checks.** It records the volume's encryption mode and key namespace under `Aux/tenant-key.cozystack.io/`, opaque to the storage, and adds the 32 MiB LUKS2 header to the backing size. For a clone or restore it compares the source's record with the target and refuses any mismatch (a key into a plain class, a plain volume into a key, or another namespace's key), pointing at a pod-based copy. No key is involved; the controller never reads Secrets.
 
 **4. At `NodeStageVolume` the node plugin opens LUKS.** kubelet reads the Secret through the node authorizer, which only allows Secrets named by volumes of pods on that node, and passes its data along. The node plugin gets the KEK (decodes `kek`, or asks the KMS), opens LUKS2 on the DRBD device with it as a key file, stages the mapper and discards the KEK. A new volume is formatted first: its own random LUKS2 volume key, one keyslot, pbkdf2 with minimum iterations since the KEK is high-entropy. DRBD below sees only ciphertext, so resync, diskless attach and node replacement need no key. A class without DRBD (`layerList: storage`) gets LUKS directly on the storage device.
@@ -113,30 +134,33 @@ The node plugin records an Event on the PVC on every open and close (`TenantKeyV
 
 ### Key sources
 
-| | Local source | KMS source (designed now, implemented later) |
+| | Local source | KMS source |
 |---|---|---|
-| Secret data | `kek-id`, `kek` | `kek-id`, `wrapped-kek`, `kms-address`, `kms-key`, `kms-token` |
+| Secret data | `kek-id`, `kek` | `kek-id`, `wrapped-kek`, `kms-address`, `kms-key`, `kms-token`; optional `kms-mount`, `kms-namespace`, `kms-ca` |
 | On stage | decode `kek` | one transit `decrypt` call to the tenant's KMS |
-| In the LUKS2 header | nothing beyond the keyslot | `kek-id` and `wrapped-kek` in a LUKS2 token, so snapshots and ciphertext backups carry them |
+| In the LUKS2 header | nothing beyond the keyslot | LUKS2 token `cozystack-kek` with `kek-id` and `wrapped-kek`, so snapshots and ciphertext backups carry them |
 | Lock | Secret withheld | Secret withheld, or the tenant revokes the token or disables the key |
 | Destroy | Secret deleted; final after etcd backup retention | KMS key destroyed; final at once |
 | Rotation | none; a new key means a copy into a new volume | a KMS key version or a rewrap of `wrapped-kek`; headers do not change |
 
-A Secret without `kek`, with a `kek` that does not decode to 32 bytes, or in an earlier draft's shape is refused at stage, and nothing is formatted.
+`kek` selects the local source and `wrapped-kek` the KMS source. A Secret with both or neither, a `kek` that does not decode to 32 bytes, or an earlier draft's shape is refused at stage, and nothing is formatted.
 
 ### KMS key source
 
-The driver speaks one protocol, the Vault and OpenBao transit `decrypt`:
+The driver speaks one protocol, the Vault and OpenBao transit `decrypt`, over HTTPS only:
 
 ```text
-POST {kms-address}/v1/transit/decrypt/{kms-key}
+POST {kms-address}/v1/{kms-mount}/decrypt/{kms-key}
 X-Vault-Token: {kms-token}
+X-Vault-Namespace: {kms-namespace}        # only when set
 {"ciphertext": "{wrapped-kek}"}
-→ {"data": {"plaintext": "<base64 of the KEK>"}}
+-> {"data": {"plaintext": "<base64 of the 32-byte KEK>"}}
 ```
 
 - OpenBao and Vault work directly, and so does any service that exposes this endpoint. Cloud KMS comes later, through such an adapter or a gRPC provider plugin.
-- The tenant encrypts the KEK with its KMS key once, with its own tooling, and puts the result in `wrapped-kek`.
+- The tenant encrypts the KEK with its transit key once, with its own tooling, and puts the result in `wrapped-kek`.
+- The call times out after 10 seconds. A 403 is `KmsAccessDenied`, which is how a revoked token or a disabled key looks; any other failure is `KmsDecryptFailed`. Either way nothing is formatted, and the KEK is zeroed after use and never logged.
+- On first format the node plugin writes the `cozystack-kek` token into the header. On every stage, if the Secret's `wrapped-kek` differs from the token's, the node plugin updates the token, so a rewrap after a KMS key rotation reaches the headers.
 - The token sits in the tenant's namespace and reaches the node plugin as part of the node-stage Secret, like the local key. No cluster-wide token creation and no cluster-wide Secret read is needed.
 - Network: every node needs egress to the tenant's KMS, and the provider opens that access. A KMS outage blocks stages of that tenant only; open volumes are not affected.
 - KMS availability is the tenant's responsibility.
@@ -177,9 +201,10 @@ Each refusal message starts with a stable reason, so layers on top can translate
 | `InvalidTenantKeyClass` | PVC event | no node-stage Secret, a fixed Secret namespace, or `luks` in the layer list |
 | `UnsupportedAccessMode` | PVC event | a tenant-key ReadWriteMany filesystem volume, or a raw-ciphertext filesystem volume |
 | `PVCNamespaceMissing` | PVC event | external-provisioner runs without `--extra-create-metadata` |
-| `KeyMalformed` | pod event | no `kek`, a `kek` that is not 32 bytes, or an earlier draft's shape |
+| `KeyMalformed` | pod event | both or neither of `kek` and `wrapped-kek`, a `kek` that is not 32 bytes, or an earlier draft's shape |
 | `KeyMismatch` | pod event | the key does not open the volume's header |
-| `KmsDecryptFailed` | pod event | the KMS does not decrypt `wrapped-kek` |
+| `KmsAccessDenied` | pod event | the KMS answers 403: the token is revoked or the key disabled |
+| `KmsDecryptFailed` | pod event | any other KMS failure: unreachable, timeout, a bad answer |
 | `SnapshotRestoreAcrossKeys` | admission denial | a DataVolume restores a snapshot into another key |
 | `TenantKeyToPlainClass` | admission denial | a clone from a tenant-key volume into a plain class |
 
@@ -228,7 +253,8 @@ What it does not promise:
 | Case | Behaviour |
 |---|---|
 | Secret missing or withheld | the pod waits in `ContainerCreating` with a kubelet event; nothing is formatted; the next stage attempt proceeds once the Secret is there |
-| Secret malformed, or the KMS refuses | stage fails with `FailedPrecondition` before the device is touched |
+| Secret malformed | stage fails with `FailedPrecondition` before the device is touched |
+| KMS access revoked | stage fails with `KmsAccessDenied`; this is the tenant's lock |
 | First format interrupted | retried only while the device is still empty; a formatted volume whose header is gone is refused, never formatted again |
 | Size | the driver adds the 32 MiB header to the backing size, so a volume exposes at least the requested size and a same-size copy fits |
 | Key withheld during a drain | live-migration targets cannot stage, so the drain blocks on those VMs |
@@ -239,20 +265,20 @@ What it does not promise:
 
 ## Testing
 
-- Unit: the LUKS state machine against a fake cryptsetup and blkid, class validation and every reason, every CDI and Velero resolution mismatch, the webhook.
+- Unit: the LUKS state machine against a fake cryptsetup and blkid, source selection, the transit call against a fake KMS (403, timeout, token refresh), class validation and every reason, every CDI and Velero resolution mismatch, the webhook.
 - helm-unittest: the linstor package, the webhook configuration, the Velero mapping.
-- E2E on the blockstor lane: two namespaces with keys; ciphertext on DRBD and every replica; a class without DRBD; reboot, restart, resync and diskless attach without a key; a withheld Secret; same-key restore and clone; CDI copies from a golden image and across namespaces; a snapshot restore across keys rejected; Velero backup and restore with no key Secret in the backup; live migration.
+- E2E on the blockstor lane: two namespaces with keys; ciphertext on DRBD and every replica; a class without DRBD; reboot, restart, resync and diskless attach without a key; a withheld Secret; same-key restore and clone; CDI copies from a golden image and across namespaces; a snapshot restore across keys rejected; Velero backup and restore with no key Secret in the backup; live migration; the KMS source against OpenBao, including a revoked token.
 - Pending: a fio comparison against the plain class, and a stage storm on one node.
 
 A first draft of the driver already passed most of these on a test stand, including live migration of a VM with LUKS open on both nodes. The KEK format is re-tested on the same lanes.
 
 ## Rollout
 
-1. blockstor-csi with node-plugin LUKS, the local source and the `CreateVolume` checks, shipped by the linstor package.
+1. blockstor-csi with node-plugin LUKS, the local and KMS sources and the `CreateVolume` checks, shipped by the linstor package.
 2. The DataVolume webhook, CDI and Velero namespace resolution, the Velero mapping.
 3. The companion proposal's key management.
 4. Administrator guide: the example class, the Secret format, the cost of copies, drains with withheld keys, the etcd retention rule.
-5. Later: the KMS source, other backends on demand, the driver part offered upstream to piraeus linstor-csi.
+5. Later: cloud KMS through an adapter, other backends on demand, the driver part offered upstream to piraeus linstor-csi.
 
 ### Future work
 
@@ -263,9 +289,8 @@ Online LUKS2 encryption in place (`cryptsetup reencrypt --encrypt`) would cover 
 1. Provisioner name: keep `linstor.csi.linbit.com` or register the fork under its own. Proposed: keep it in the first release, so existing PVs and classes move over unchanged.
 2. Where the driver changes live. Proposed: `cozystack/blockstor-csi` now, changes kept in separate files, offered upstream to piraeus linstor-csi.
 3. KMS source: should the driver also check the KMS address against an operator allowlist, beyond the egress the provider opens? Proposed: yes.
-4. KMS source: after the tenant rotates its KMS key, headers keep the older `wrapped-kek` in their token. Is it enough that the KMS keeps older versions able to decrypt, or should the node plugin refresh the token on stage? Proposed: refresh on stage.
-5. A second backend: is the cluster-wide Secret read of Ceph-CSI and Portworx acceptable? Proposed: yes for Ceph with a documented warning; Portworx waits for a user who needs it.
-6. Ship an example tenant-key class in the linstor package values, off by default, or only document it. Proposed: document only.
+4. A second backend: is the cluster-wide Secret read of Ceph-CSI and Portworx acceptable? Proposed: yes for Ceph with a documented warning; Portworx waits for a user who needs it.
+5. Ship an example tenant-key class in the linstor package values, off by default, or only document it. Proposed: document only.
 
 ## Alternatives considered
 
