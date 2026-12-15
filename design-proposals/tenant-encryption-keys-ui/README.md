@@ -60,10 +60,10 @@ encryption:
   state: Active       # Active | Locked | Destroyed
 ```
 
-- cozystack-controller watches PVCs in tenant namespaces. On the first PVC in a tenant-key class (found by the `encryption.cozystack.io/mode: tenant-key` label) in a namespace without a key, it generates a random 32-byte KEK, a `kek-id` and a random wrap key, and writes `default.encryption-key` in the backend's local format, labelled `velero.io/exclude-from-backup: "true"`. The pod waits in `ContainerCreating` until the Secret exists, then opens as usual.
+- cozystack-controller watches PVCs in tenant namespaces. On the first PVC in a tenant-key class (found by the `encryption.cozystack.io/mode: tenant-key` label) in a namespace without a key, it generates 32 random bytes and a `kek-id`, and writes `default.encryption-key` with exactly `kek-id` and `kek`, the backend's local format, labelled `velero.io/exclude-from-backup: "true"`. The pod waits in `ContainerCreating` until the Secret exists, then opens as usual.
 - `state: Locked`: the controller moves the Secret to `default.disabled-encryption-key`, so kubelet no longer finds it. Open volumes stay open until their pod stops; nothing opens again. `state: Active` moves it back.
 - `state: Destroyed`: the controller deletes the Secret. Every volume, snapshot and ciphertext backup under the key is unreadable from then on, final once the etcd backup retention period has passed.
-- Rotation is a re-wrap with a new random wrap key over the same KEK. Since nothing outside the cluster holds the wrap key, rotation protects nothing a tenant can see; it is available to operators, not exposed as a tenant field.
+- There is no rotation in the platform mode. A tenant that wants a new key copies its volumes into new ones under it.
 
 ### KMS mode
 
@@ -85,9 +85,15 @@ encryption:
 
 ### What the tenant sees
 
-cozystack-controller counts volumes, open volumes, snapshots and ciphertext backups under the key and reports them with the key's mode, state and `kek-id`. Where they are shown is an open question.
+cozystack-controller counts volumes, open volumes, snapshots and ciphertext backups under the key and reports them in the `Tenant` status with the key's mode, `kek-id` and state: `Active`, `Locked`, `Destroyed`, or `External` for a key Secret the controller did not write. An `External` key is locked and destroyed at its source, the operator or the #82 store that wrote it; the controller never moves or deletes it.
 
 The backend records an Event on the PVC each time a volume opens or closes, with the node and the `kek-id`. Events expire after the API server's event TTL (one hour by default), so a durable trail needs an event exporter; in the KMS mode the tenant's KMS audit log is the durable trail.
+
+### Disaster recovery
+
+A tenant's own restores already work through RestoreJob in the same namespace. Platform disaster recovery without a KMS is an etcd restore: the key Secret comes back with the etcd backup, and no export is needed. Moving a tenant into another cluster is a migration, not DR, and is out of scope for this version. Because the key lives in etcd and its backups, the tenant guide says that for an encrypted tenant the etcd backup retention period also sets when a destroy becomes final.
+
+In the KMS mode the wrapped KEK travels in the LUKS2 header, so a restore opens wherever the tenant's KMS is reachable.
 
 ### Tenant deletion
 
@@ -97,7 +103,7 @@ Deleting a tenant deletes its namespace and the key Secret with it, at once: eve
 
 - `Tenant` values gain `encryption.mode`, `encryption.state` and `encryption.kms`.
 - No application API changes. Tenants opt in by picking a tenant-key class; the console marks those classes by their label.
-- Tenant guide: the two modes, what `Locked` and `Destroyed` do, tenant deletion as an immediate crypto-shred, the event TTL, and what the platform can still read in the platform mode.
+- Tenant guide: the two modes, what `Locked`, `Destroyed` and `External` mean, tenant deletion as an immediate crypto-shred, that the etcd backup retention period sets when a destroy becomes final, the event TTL, and what the platform can still read in the platform mode.
 - Operator guide: locked keys block live migration during drains; a tenant-key VM disk from a golden image costs its full size on every replica, and `fstrim` in the guest gives space back.
 
 | Component | Change |
@@ -124,7 +130,7 @@ Deleting a tenant deletes its namespace and the key Secret with it, at once: eve
 - Two PVCs at once in a namespace without a key: the controller creates the Secret once (create, not update; the loser re-reads).
 - `state: Locked` during a drain: live-migration targets cannot stage; the drain blocks on those VMs.
 - KMS mode with the credential missing or revoked: stage fails with an event; nothing is formatted.
-- A Secret at that name not written by the controller: in the platform mode the controller leaves it alone and reports a condition; this is how an operator brings a key of its own.
+- A Secret at that name not written by the controller: the controller leaves it alone and the `Tenant` status shows `External`; lock and destroy happen where it came from. This is how an operator, or a tenant through #82, brings a key of its own.
 
 ## Testing
 
@@ -139,12 +145,8 @@ Deleting a tenant deletes its namespace and the key Secret with it, at once: eve
 
 ## Open questions
 
-1. Disaster recovery. A tenant's own restores already work through RestoreJob in the same namespace, so this is about platform DR only.
-    1. Is the scenario a lost cluster restored by the operator, or a tenant moved into another cluster? The second is a migration, not DR.
-    2. If the cluster is lost and the operator restores etcd, the Secret comes back from the etcd backup and no export is needed. If it is a new cluster restored with Velero, the key Secret is excluded from backups, so someone must hold the key outside etcd. Is that the operator or the tenant?
-    3. If the tenant holds an export, the tenant becomes part of platform DR, and that has to be written down as a responsibility boundary.
-    4. In the KMS mode the wrapped KEK travels in the LUKS2 header, so any restore opens wherever the tenant's KMS is reachable; DR there is the tenant's KMS availability.
-2. Where the counts and state are shown: `Tenant` status, a condition, or the console only.
+1. Platform restore without an etcd backup, for example a new cluster restored from Velero only. The key Secret is not in Velero backups, so the keys are gone. Is that an accepted limit, or does someone hold an export, and is that the operator or the tenant? If the tenant holds it, the tenant becomes part of platform DR, and that has to be written down as a responsibility boundary.
+2. Besides the `Tenant` status, whether the counts and state also show as a condition or in the console.
 3. Whether `state: Destroyed` needs a confirmation or a grace period, and how values express it (a destroy-after time, a second field).
 4. In the KMS mode, who encrypts the KEK with the tenant's key at setup.
 5. Which tenant tier may change `encryption`.
