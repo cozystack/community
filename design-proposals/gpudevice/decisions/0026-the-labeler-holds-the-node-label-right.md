@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#160`](https://github.com/cozystack/community/pull/160)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#5632`](https://github.com/cozystack/cozystack/pull/5632) (the labeler, its service account and the label policy)
 
 ## Context
 
