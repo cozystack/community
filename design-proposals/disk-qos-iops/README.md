@@ -6,16 +6,17 @@
 ## Overview
 
 - Cozystack cannot cap the IOPS or bandwidth of an individual volume. One tenant workload saturating the storage backend degrades every co-tenant on the same nodes.
-- The storage layer carries the QoS parameters but nothing applies them. linstor-csi reads `qos.linbit.com/{rbps,wbps,riops,wiops}` from the `StorageClass` into `VolumeAttachment` metadata; the `nri-volume-qos` plugin would apply them via cgroup v2 `io.max`, but Cozystack does not ship that plugin. There is no user-facing API either.
-- **Primary target: managed PostgreSQL (CloudNativePG).** There is no new tenant field: a tenant selects a tier through the existing `storageClass` field, so once an operator creates a tier `StorageClass` it is selectable immediately. The default enforcement path caps per container, so the shipped contract is per-container-per-volume until an upstream pod-parent cap lands (Enforcement); the title's "per-volume" is the target, not the Phase 1 guarantee.
-- **This is an operator isolation tool, not default isolation.** It is opt-in: a tenant picks a tier `StorageClass`, and the options API offers every class unfiltered, so a tenant can still pick an unlimited one. Co-tenant protection holds only when the operator also sets a per-tier `ResourceQuota` (Design: Per-tenant), including quota 0 on unlimited classes.
-- **Mechanism is decided by Phase 0, not assumed.** The default is the upstream per-container `nri-volume-qos` path; a node-agent writing `io.max` per volume-device on the `kubepods` cgroup is a possible follow-up, gated on a prototype and a throttling test. Both depend on one unproven fact: that `io.max` throttles a stacked DRBD device at all (below).
+- The storage layer carries QoS parameters but nothing applies them: linstor-csi reads `qos.linbit.com/*` into `VolumeAttachment` metadata; a cgroup `io.max` enforcer is missing. Floor is linstor-csi v1.13.3, because the shipped v1.13.2 lets clones and restores inherit the source volume's limits.
+- **Primary target: managed PostgreSQL (CloudNativePG).**
+- **What this proposal asks to accept now:** the `tier` contract (Design) and the Phase 0 measurement. Phases 1-3 are revised from Phase 0's result. Everything about the enforcement mechanism below is deliberately two-branched because the choice is a Phase 0 output.
+- **It is an operator tool, not default isolation.** It is opt-in; the options API offers every class unfiltered, so a tenant can run unlimited unless the operator also gives unlimited usage a reservation (Per-tenant). That lever is tenant-wide (VMs, Kafka, Kubernetes, not just databases) and its enforcement is blocked on community#48 phases 3-5, so until those merge the problem in the first bullet is not yet solved.
 
 ## Scope and related proposals
 
-- **Approximates** [cozystack/cozystack#428](https://github.com/cozystack/cozystack/issues/428) ("IOPS limitation per tenant"). It caps per-volume rate and bounds how many rated volumes a tenant holds, but does not cap a tenant's aggregate cross-node disk rate (no cgroup spans nodes). A true per-tenant rate budget is a non-goal. [themoriarti took #428](https://github.com/cozystack/cozystack/issues/428) on 2026-11-18 (tolerations, the clone/restore fix, per-StorageClass quotas); this proposal aims to align with that work, to be confirmed with its owner.
-- Orthogonal to [community#48](https://github.com/cozystack/community/pull/48): #48 bounds allocated bytes, this bounds rate; neither bounds the other.
-- CNPG is first (the pilot ask, and its buffered-write path needed proving). VM disks are Phase 3; tenant Kubernetes PVCs go through kubevirt-csi/hotplug and also land in Phase 3, so the noisy-neighbour case for guest clusters is not covered before then.
+- **Approximates** [cozystack/cozystack#428](https://github.com/cozystack/cozystack/issues/428): it caps per-volume rate and bounds how many rated volumes a tenant holds, but not a tenant's aggregate cross-node disk rate (a non-goal; no cgroup spans nodes).
+- **Depends on** [community#48 (Accepted)](https://github.com/cozystack/community/pull/48): the per-tenant part uses its reservation model, and #48 deletes the chart-rendered `tenant-quota` object. #48 phases 1-2 (the reservation evaluator, `pkg/reservation`, compute only) are on main; phases 3-5 (enforcement) are not.
+- CNPG is first (the pilot ask; its buffered-write path is proven in Phase 0a). VM disks, guest-cluster (kubevirt-csi) PVCs and hotplug are Phase 3.
+- Owners: implementer `@IvanHunters` (to be coordinated with themoriarti, who took #428 on 2026-11-18); NRI-plugin owner in Cozystack `@IvanHunters` (bumps and watches it as part of the trusted computing base).
 - Upstream: [`nri-volume-qos`](https://github.com/piraeusdatastore/nri-volume-qos), [`linstor-csi`](https://github.com/piraeusdatastore/linstor-csi), [kernel cgroup v2 docs](https://docs.kernel.org/admin-guide/cgroup-v2.html).
 
 ## Context
@@ -23,152 +24,133 @@
 ### Current state
 
 | Component | Status | Detail |
-|---|---|---|
-| CSI QoS parameters | Upstream ready; needs bump | linstor-csi writes the four `qos.linbit.com/*` keys into `VolumeAttachment` metadata. Cozystack ships v1.13.2; bump to v1.13.3 (clones/restores otherwise inherit the source's limits). |
-| `nri-volume-qos` plugin | Not shipped | Absent from the monorepo; metadata alone enforces nothing. v0.1.3, per-container; PRs [#28](https://github.com/piraeusdatastore/nri-volume-qos/pull/28)/[#29](https://github.com/piraeusdatastore/nri-volume-qos/pull/29) add live/annotation updates. |
-| Per-tier ResourceQuota | Needs a `cozy-lib` fix | The quota mechanism exists and counts managed-DB PVCs, but per-StorageClass keys render broken today (below). |
-| node-agent mechanism | Candidate, no prototype | Volume-wide `io.max` on `kubepods`; gated on the DRBD test. |
-| User-facing API | Uses the existing field | No new tier field is added; the `storageClass` field exists already. What is missing is a managed set of tier classes and the per-tier quota. |
+| --- | --- | --- |
+| CSI QoS parameters | Needs bump | Cozystack ships linstor-csi v1.13.2; bump to v1.13.3 (clone/restore inheritance fix). |
+| `io.max` enforcer | Not shipped | Neither candidate mechanism (below) is in the monorepo. |
+| Per-tenant reservation | Blocked on #48 | `pkg/reservation` (compute) is on main; enforcement phases are not. |
+| `tier` API | Absent | No `tier` field on any app. |
 
-### QoS contract and tier immutability
+### The `io.max` contract
 
-- Parameters `qos.linbit.com/{rbps,wbps}` (bytes/s) and `{riops,wiops}` (ops/s); all optional. `io.max` sets a sustained rate (temporary bursts above it are allowed) and has no combined read+write limit, so a single Proxmox `iops`/`mbps_max` does not map 1:1.
-- A tier is a `StorageClass`, and the app's `storageClass` field is `@immutable` (`self == oldSelf`), so a volume's tier is fixed for its life. Changing a tier means re-provisioning (Design: Changing a limit).
+- `io.max` is a sustained-rate cap with no configurable burst (the kernel allows temporary bursts above it) and no combined read+write limit, so a single Proxmox `iops`/`mbps_max` (what a migrating operator expects) does not map 1:1.
+- It bounds direct I/O and disk reads (charged to the submitter; qemu `cache=none` is direct). It does NOT bound page-cache read hits (no bio). Buffered writes are bounded when ext4 is not `data=journal` (verified: CSI default ext4, `data=ordered`); the one real leak to root is jbd2 journal I/O (measure its share in Phase 0a). On kernel 6.12+ blk-throttle passes `REQ_META` as debt, so Talos 6.18 has no metadata-starvation class.
+- **DRBD is throttled.** In Linux 6.18 `blk_throtl_bio` runs in `submit_bio_noacct` (`block/blk-core.c:877`) before the bio reaches the driver, in the submitter's (or writeback) cgroup; DRBD worker threads only touch the unthrottled backing device. So `io.max` on the DRBD `major:minor` bounds the tenant's writes regardless of DRBD threading.
 
 ### Prerequisites
 
-| Requirement | Floor | Talos 1.14.2 |
-|---|---|---|
+| Requirement | Floor | Talos (Cozystack 1.7.x pins 1.14.2) |
+| --- | --- | --- |
 | Kubernetes | 1.26+ | Yes |
-| Kernel (cgroup v2 IO controller) | 5.14+ | Yes (6.18) |
-| NRI runtime (plugin path) | containerd 1.7+ | Yes (containerd 2.x); NRI on since Talos 1.14, via `machine.files` on 1.13 |
-| cgroup-writeback FS (buffered writes) | ext4/xfs/btrfs/f2fs, ext4 not `data=journal` | ext4 verified (CSI default, `data=ordered`) |
+| Kernel (cgroup v2 IO + writeback) | 5.14+ | Yes (6.18) |
+| NRI (plugin path only) | containerd 1.7+ | On since Talos 1.14. On Talos 1.13 Cozystack does NOT enable NRI (it writes only `device_ownership_from_security_context`), so the plugin path there is a per-node machine-config change. The node-agent path needs no NRI. |
+| cgroup-writeback FS | ext4/xfs/btrfs/f2fs | ext4 verified |
 
-## Enforcement
+## Mechanism (Phase 0 chooses)
 
-### What `io.max` bounds
+The target contract is a per-volume ceiling. Two mechanisms can enforce it; they differ by structure, known now, so Phase 0 confirms a prototype rather than discovering the difference:
 
-| I/O path | Bounded? | Notes |
-|---|---|---|
-| Direct I/O; disk reads (miss, readahead) | Yes | Charged to the submitter. qemu `cache=none` is direct. |
-| Reads served from page cache | No | No bio; the read ceiling is a device-read ceiling. |
-| Buffered writes | Expected; Phase 0 measures | `blk_throtl` reaches DRBD and ext4 (non-`data=journal`) attributes writeback to the cgroup. Leaks to root: jbd2 journal, shared-inode writeback, DRBD replication I/O. jbd2 is per-volume, and on kernel >= 6.12 blk-throttle lets `REQ_META` through as debt (commit `29390bb5661d`), so the old metadata-starvation class does not apply to Talos 6.18. Measure the leak share rather than model it. |
+| | A. `nri-volume-qos` plugin | B. node-agent on `kubepods` |
+| --- | --- | --- |
+| Granularity | Per container (`CreateContainer`); a pod sharing a PVC gets ~Nx the ceiling (CNPG + barman ~2x; two pods on one RWO PVC 2x). Walks every CSI volume of the pod, so a VM `compute` container is limited but hotplug/kubevirt-csi volumes are not. | Per volume-device, volume-wide (blk-throttle is hierarchical), covers qemu. |
+| Running containers / in-place | Needs the live-update PRs #28/#29, declined upstream 2026-12-11 (moved to issue #38); unscheduled. | Rewrites the device line in place. |
+| NRI | Required (so a Talos 1.13 machine-config change). | None. |
+| Fail-closed | Via the NRI default validator, with caveats (Observability). | n/a (limit is not per-container). |
+| Maturity | Ships upstream; v0.1.3, per-container logic untested. | Net-new, privileged, no prototype; device discovery, attach/detach reconcile and security unspecified. Talos runs kubelet with the cgroupfs driver, so the parent is `kubepods`, not `kubepods.slice`. |
+| Backend reach | LINSTOR-specific (reads `qos.linbit.com` from the VA); matters for the blockstor open question. | Device-level, backend-agnostic. |
 
-### Mechanism and Phase 0
+**Selection rule (operable):** choose B if a prototype holds the `kubepods` device line across attach, detach, reboot and container restart, and its privileged node-agent passes security review; otherwise ship A, with the default validator enabled and the per-container ~Nx documented as a known limitation until an upstream pod-parent cap lands.
 
-The default mechanism is **the upstream `linstor-csi` + `nri-volume-qos` path**, added as a system package. It writes `io.max` per container at `CreateContainer`. It ships upstream today, but is per-container: it sets no pod-parent cap, so a pod sharing a PVC gets about Nx the ceiling (CNPG plus its barman sidecar is ~2x; two pods on one RWO PVC on a node, which Kubernetes allows, is 2x). Running-container and in-place updates need upstream PRs #28/#29. **So with this path the shipped contract is per-container-per-volume until an upstream pod-parent cap exists**; do not advertise a strict per-volume cap while only this path ships.
+### Phase 0 measurement
 
-A **node-agent** writing one `io.max` line per volume-device on `kubepods.slice` would be volume-wide (blk-throttle is hierarchical, and kubelet does not manage the `io` controller there), apply to running containers, and cover qemu. It is net-new, privileged, has no prototype, and its device-discovery, attach/detach reconcile, `daemon-reload` recovery, security and owner are not worked out here. It is a possible follow-up, not a plan.
+On a real CNPG `pgbench` buffered-write load, on BOTH shipped classes: `replicated` (DRBD, replica multiplier > 1) and the default `local` (`layerList: storage`, no DRBD, multiplier 1, where `storageClass: ""` lands). `fio --direct=1` is not evidence.
 
-**One fact gates both paths:** does `io.max` actually throttle a stacked DRBD device (`147:N` over a backing dm/zvol), i.e. does the bio keep its cgroup association through DRBD's worker threads? This is not confirmed from source. The `replicated` class is all DRBD, so if the answer is no, neither path works there and the feature is `local`-only until fixed upstream. This is the hard gate.
-
-Phase 0 is two parts:
-- **0a (blocks Phase 1):** validate the default path. Does `io.max` throttle buffered writes on `replicated` (DRBD) and on the default `local` (`layerList: storage`, no DRBD, where `storageClass: ""` lands)? Measure on a real CNPG `pgbench` load (not `fio --direct=1`): throttled run at or below the ceiling for `wbps`/`wiops`; TPS and p99 commit latency under a checkpoint; the usability floor; the leak share.
-- **0b (timeboxed, does not block):** prototype the node-agent and test `io.max` on `kubepods` for `147:N`. Adopt it only if the per-container gap materially hurts the target workloads and the prototype holds; otherwise ship the default path and close the per-container gap upstream.
+- **Phase 0a (common to both, blocks Phase 1):** throttled run at/below ceiling for `wbps`/`wiops`; TPS and p99 commit latency under a checkpoint; the usability floor (ceiling below which the DB is unusable); the jbd2 leak share.
+- **Phase 0b (the node-agent prototype):** the selection-rule lifecycle test above, measured on the same load so A and B are compared like-for-like.
 
 ## Design
 
-### Tiers and the user-facing API
+### The `tier` field
 
-- A tier is a named `StorageClass` the tenant selects through the existing `storageClass` field. The operator creates the tier classes (tenants cannot create `StorageClass`es; they are cluster-scoped); one LINSTOR `StorageClass` carries both the replication `layerList` and the `qos.linbit.com/*` parameters, which do not conflict. The tenant supplies no numbers, so there is no free-form limit value to validate; validation is that the chosen class exists.
-- Tiers multiply with replication: a `gold` rate on `local` and on `replicated` are two classes. Keep the set small and name it explicitly.
-- **Tier semantics are backend-independent** and must be defined as a ceiling (a sustained rate cap, no guaranteed floor), because backends throttle differently:
-
-| Backend | Tier maps to | Status |
-|---|---|---|
-| LINSTOR | `qos.linbit.com/*` on the `StorageClass` | The target. Enforcement needs the plugin or node-agent (above). |
-| proxmox-csi | `diskIOPS`/`diskMBps`, in-place via `VolumeAttributesClass` | Upstream supports it, but Cozystack does not wire the parameters and ships it only for guest clusters on `substrate: proxmox`, not managed DBs. A future option, not current. |
-| blockstor | unknown | Open question: whether it exposes rate-QoS at all (below). |
+- The API is a `tier` field on the workload, separate from `storageClass`. Each backend maps the tier itself: LINSTOR to `qos.linbit.com/*`, proxmox-csi to `diskIOPS`/`diskMBps`, blockstor to whatever it exposes (open question). The tenant supplies a tier name, not numbers; validation is that the tier exists.
+- Under candidate A a tier is realised as one `StorageClass` per tier (its `parameters` carry the LINSTOR keys); the `tier` field only hides the class name. Because `StorageClass` `parameters` are immutable, changing a tier is a re-provision (for Postgres, a database rebuild with downtime) unless candidate B is chosen, which rewrites the limit in place. This is why the tier is a field and not a raw `StorageClass` the tenant edits.
 
 ### Per-tenant ceiling
 
-- Per-volume ceilings plus a per-tier `ResourceQuota` on `<class>.storageclass.storage.k8s.io/persistentvolumeclaims` (count) and `.../requests.storage`. The PVC count bounds the "many small volumes" case; quota 0 forbids a tier. This is a coarse per-tenant bound (volume count x tier ceiling), not a single aggregate rate budget.
-- **This needs a `cozy-lib` fix to work.** Managed-DB PVCs live in the tenant's management-cluster namespace and a `ResourceQuota` there counts them (the workload monitor already does). But `cozy-lib.resources.flattenResource` prefixes every non-raw key with `requests.`/`limits.`, turning `<class>.storageclass.storage.k8s.io/requests.storage` into a key for a non-existent class `requests.<class>`, which bounds nothing. Treat the flatten fix and its quota-controller path as implementation work this proposal depends on, not an existing primitive.
-
-### Changing a limit: tier versus rate
-
-- **Changing the tier** (gold to silver) is a different `StorageClass`, and `storageClass` is `@immutable`: for a managed Postgres this is a full re-provision, a data migration with downtime, not self-service. State this cost to the tenant. For VM disks, [cozystack/cozystack#5521](https://github.com/cozystack/cozystack/issues/5521) is the closest path.
-- **Changing the rate in place** (an operator correcting a ceiling without moving tier) has no CSI path: `StorageClass` `parameters` are immutable, linstor-csi has no `ControllerModifyVolume`, and even with it external-attacher does not re-publish an attached volume's metadata. The source of truth would be the LINSTOR aux property (applied on the next attach, not a same-node restart), the `kubepods` line (node-agent), or pod annotations (nri PR #29; note the annotation applies to every CSI volume of the pod, which fits the single-PVC CNPG layout but not a per-PVC limit for multi-volume pods). Until one of these ships, in-place rate change is out of scope and the answer is re-provision.
+- A per-tenant reservation (community#48, declared on each `ApplicationDefinition`) bounds how many rated volumes a tenant holds; unlimited is itself a tier whose reservation an operator can set to 0 to forbid it. This is a coarse bound (volume count x tier ceiling), not an aggregate rate budget, and its enforcement waits on #48 phases 3-5. Do not re-home tenant limits onto the `tenant-quota` object #48 removes.
 
 ### Multi-volume databases
 
-Cozystack CNPG provisions one data PVC (no separate `walStorage`), so one tier covers data and WAL. If `walStorage`/tablespaces or ClickHouse multi-disk are enabled, each PVC takes a tier (the same one, or a separate class for WAL); a tier is per-volume, so there is no single limit to split.
+Cozystack CNPG provisions one data PVC, so one tier covers data and WAL. If `walStorage`/tablespaces or ClickHouse multi-disk are enabled, each PVC needs its own tier, which a per-pod limit source cannot express.
 
-### Plugin packaging (default path)
+### Plugin packaging (candidate A)
 
-Add `nri-volume-qos` as a digest-pinned system package in `kube-system`. Its DaemonSet runs `privileged: true`, `system-node-critical`, and ships no tolerations (add them for tainted nodes). v0.1.3 has no tests for the plugin logic; tenant isolation rests on it, so it is a trusted-computing-base addition. **Maintenance owner: TBD** (upstream CODEOWNERS is `@piraeusdatastore/linbit-devs`; a Cozystack owner who bumps and watches it is required for acceptance).
+Digest-pinned system package in `kube-system`; DaemonSet `privileged`, `system-node-critical`, add tolerations for tainted nodes. A trusted-computing-base addition, owned by `@IvanHunters`.
 
 ## Enforcement observability
 
-An unenforced limit must be visible; detection is part of Phase 1.
+An unenforced limit must be visible; detection is Phase 1. For candidate A, readiness is not enough: a container created while the plugin was down stays unlimited (it hooks only `CreateContainer`), and the plugin fails open (logged only at verbosity 4) when a `VolumeAttachment` is not yet cached or metadata is missing. Detection must compare each running container's actual `io.max` against its tier, not trust readiness or logs. For candidate B, detection compares the device line on `kubepods` and alerts if the agent is down.
 
-- **Plugin not applying:** a crash-looping plugin pod stays phase `Running`, and a tainted node without a plugin pod has none, so "non-Running pod" misses both. Use plugin-container readiness, and compare nodes running limited pods against nodes with a ready plugin.
-- **Fail-open cases (plugin v0.1.3):** no device in metadata, a failed `stat`, or an unparsable value are logged and skipped. Surface them.
-- **Containers that stayed unlimited after a plugin outage:** the plugin only acts at `CreateContainer`, so a container started while the plugin was down keeps no limit after the plugin recovers (readiness alone does not catch this). Detection must reconcile the declared limit against the actual `io.max` of the volume's cgroups, not just check that a plugin is ready now.
-- **Fail-closed is weak as a runtime gate.** `CreateContainer` can block a new container, but a plugin transport error/timeout starts it unlimited and it gates only new containers. A node label + `nodeAffinity` gates scheduling, not execution: it does not evict a running pod and does not gate a kubelet container restart after the plugin dies, so a restarted container can come up unlimited. A node-agent would avoid this, if it holds, since its limit sits on `kubepods` independent of container lifecycle.
+**Fail-closed (candidate A):** the NRI default validator (NRI v0.12.0, Talos 1.14) rejects a container when a required plugin has not processed it. It is off by default (enable with `default_validator.enable = true`), takes `required_plugins` or the pod annotation `required-plugins.noderesource.dev`, and the plugin registers as `qos.linbit.com`. It covers a kubelet restart after the plugin dies and a node without the plugin; it does NOT cover a plugin that times out (recorded before the call) or the plugin's own skips. `required_plugins` is global, so static pods (and any pod on a node before the plugin starts) need `tolerate_missing_plugins_annotation` or they will not start, which is a fail-closed blast-radius question to settle.
 
 ## Security
 
-- **Plugin trust (default path):** `privileged`, `system-node-critical`, v0.1.3, untested at the plugin layer; a trusted-computing-base addition with a named owner.
-- **Backend load is ceiling x replica count.** The limit is per-node on the logical device; DRBD kernel workers replicate each write outside the tenant cgroup, so replica writes are not throttled. Multiplier is 1 on `local`, > 1 on `replicated`. Capacity planning uses it.
-- **Oversubscription.** The sum of ceilings on a node can exceed pool throughput; document an oversubscription policy, since co-tenant protection depends on it, not on the per-volume ceiling alone.
-- **Coverage.** Opt-in and default-unlimited (see Overview): one unlimited volume still saturates the pool, and DRBD resync after a node failure is unbounded regardless of ceilings.
+- **Plugin trust (candidate A):** `privileged`, `system-node-critical`, v0.1.3, untested; a TCB addition owned by `@IvanHunters`.
+- **Backend load is ceiling x replica count.** DRBD replicates each write to every replica from a receiver thread onto the backing device, outside the tenant cgroup and unthrottled. Multiplier 1 on `local`, > 1 on `replicated`; capacity planning uses it.
+- **Oversubscription.** The sum of ceilings on a node can exceed pool throughput; an oversubscription policy is an open question.
+- **Coverage.** Default-unlimited, so one unlimited volume still saturates the pool, and DRBD resync after a node failure is unbounded regardless of ceilings.
 
 ## Upgrade and rollback
 
-- **Existing volumes are not limited retroactively.** `storageClass` is immutable, so databases provisioned before a tier exists keep their class; applying a limit to them is a re-provision. State this for the pilot's existing databases.
-- **Enabling the path** is additive: add the plugin package (and the `cozy-lib` quota fix). No runtime restart on Talos 1.14; on 1.13 NRI is already enabled via `machine.files`. Non-Talos installs must enable NRI themselves.
-- **Rollback.** Removing the package stops new limits but does not clear `io.max` from running containers until they restart. No data-format change.
+- **Candidate A:** existing volumes are not limited retroactively (applying a tier is a re-provision); rollback removes the package but leaves `io.max` on running containers until they restart. On Talos 1.13 enabling NRI is a per-node machine-config change, and the existing `20-customization.part` is written `op: create`, so the NRI stanza must merge into it.
+- **Candidate B:** the agent re-limits running containers in place; rollback removes the agent and must also clear the `kubepods` device lines it wrote.
 
 ## Failure and edge cases
 
 | Case | Behaviour / handling |
-|---|---|
-| Buffered-write leaks (jbd2, shared-inode writeback, DRBD replication) | Charged to root; measure the share in Phase 0. No jbd2 metadata starvation on kernel 6.12+. |
-| Shared-PVC pod (CNPG + barman) or two pods on one RWO PVC | Default path: each gets the full ceiling (~Nx). Node-agent: bounded. |
-| Container restarted after the plugin dies | Default path: comes up unlimited; node-affinity does not gate a restart. |
-| Write-limited CNPG replica | Falls behind on WAL flush, raising replication lag. `synchronous_commit=on` waits for the standby's WAL FLUSH (not replay); Cozystack sets `quorum.maxSyncReplicas: 0`, so no sync replicas and the primary is not blocked by default. |
-| Backup under a low ceiling | `io.max` delays, does not drop; timing risk (WAL/`pg_basebackup` lag, deadline). Verify the backup restores and passes integrity. |
-| VM hotplug disk (kubevirt-csi) | Attaches through an `hp-volume-*` pod; the limit likely lands there, not on qemu. Phase 3. |
+| --- | --- |
+| Buffered-write leak | jbd2 to root (measure in Phase 0a); shared-inode writeback is misattributed between cgroups, not lost to root; DRBD replication is the bounded multiplier. |
+| Shared-PVC pod (CNPG + barman) or two pods on one RWO PVC | A: each gets the full ceiling (~Nx). B: bounded. |
+| VM pod | A: `compute` is limited, hotplug/kubevirt-csi volumes are not. B: covers qemu. |
+| Write-limited CNPG replica | Falls behind on WAL flush, raising lag. `synchronous_commit=on` waits for the standby's WAL FLUSH (not replay); Cozystack sets `quorum.maxSyncReplicas: 0`, so no sync replicas and no primary impact by default. |
+| Backup under a low ceiling | `io.max` delays, does not drop; timing risk. Verify the backup restores and passes integrity. |
 
 ## Testing
 
 | Layer | Assertion |
-|---|---|
-| Unit | Admission: the chosen tier class exists. Per-tier `ResourceQuota` keys render correctly (the `cozy-lib` fix) and the apiserver accepts them. |
-| Phase 0a | CNPG `pgbench` on `replicated` and `local`: throttled at/below ceiling for `wbps`/`wiops`; TPS + p99 commit latency under checkpoint; usability floor; leak share. Not `fio --direct=1`. |
-| Phase 0b | node-agent `io.max` on `kubepods` throttles `147:N`. |
-| Observability | On a plugin-down node and each fail-open case, the unenforced state is surfaced. |
+| --- | --- |
+| Unit | Admission: the tier exists; tier-to-backend mapping. |
+| Phase 0 | As in Phase 0 measurement, both candidates on `replicated` and `local`. |
+| Observability | A container (A) or device line (B) whose actual `io.max` does not match its tier is surfaced. |
 | Backup | CNPG backup at a low ceiling restores and passes integrity. |
 
 ## Rollout
 
-0. **Phase 0a (blocks Phase 1):** validate the default path on `replicated` and `local`, including the DRBD gate. **Phase 0b (timeboxed, parallel):** prototype the node-agent.
-1. **Phase 1:** ship the `nri-volume-qos` package, the `cozy-lib` quota fix, the per-tier `ResourceQuota`, operator-created tier `StorageClass`es, and the detection. The quota ships here, not later, because a tier class is tenant-selectable through `storageClass` the moment it exists, so the isolation lever must land with it.
-2. **Phase 2:** CNPG documentation of the tier set and the tier-change (re-provision) semantics, the per-backend mapping, and a dashboard. No new API field.
-3. **Phase 3:** VM disks (after RWX/hotplug), generic PVCs, dashboard, docs.
+0. **Phase 0 (blocks Phase 1):** Phase 0a (common) and 0b (node-agent prototype) above; apply the selection rule.
+1. **Phase 1:** ship the chosen mechanism and the detection; operator-created tiers only. Per-tenant enforcement lands with #48 phases 3-5.
+2. **Phase 2:** the `tier` field, its per-backend mapping, and the tier-change semantics (re-provision under A, in-place under B).
+3. **Phase 3:** VM disks (after RWX/hotplug), guest-cluster PVCs, dashboard, docs.
 
 ## Non-goals
 
 - A true per-tenant aggregate cross-node disk-rate budget (no cgroup spans nodes).
 - A guaranteed minimum (reserved) IOPS floor; this is a ceiling only.
-- In-place tier change without re-provision; in-place rate change before an upstream path exists.
-- VM disks and Proxmox-style live-migration before Phase 3.
+- VM disks, guest-cluster PVCs and live-migration before Phase 3.
 
 ## Open questions
 
-- **DRBD gate (Phase 0a).** Does `io.max` throttle a stacked DRBD device? If not, the feature is `local`-only until fixed upstream.
-- **Owners.** Who owns the NRI plugin in Cozystack (acceptance needs this); coordination with themoriarti's #428 work.
-- **`cozy-lib` quota fix.** Make per-StorageClass quota keys render unprefixed, and confirm the quota controller and admission accept them.
-- **Oversubscription policy**, and whether a class carries a default tier or volumes default to unlimited.
-- **blockstor.** The planned default backend: does it expose rate-QoS at all? If not, the design is LINSTOR-only.
+- **Mechanism (Phase 0).** The selection rule above: does the node-agent prototype hold and pass security, or do we ship the plugin with the validator and documented ~Nx?
+- **Coordination with themoriarti (#428).** Implementer and plugin owner are both `@IvanHunters` (stated above); the split of work against themoriarti's #428 is still to be agreed.
+- **Tier catalogue.** Where tiers are defined (CRD / ConfigMap / values), who owns the set, and the admission check that a tier exists (not yet designed). Needs at least two example tiers with numbers.
+- **Per-tenant coverage.** Define tiers for every application, or state which tenants the lever is for.
+- **blockstor.** The planned default backend: does it expose rate-QoS? If not, candidate A (LINSTOR-specific) narrows the design.
+- **Oversubscription policy** and whether a class carries a default tier.
 
 ## Alternatives considered
 
 | Alternative | Why rejected / noted |
-|---|---|
-| Free-form numeric limit field per volume | Rejected: a named tier is the contract and needs no tenant-supplied numbers to validate. |
-| Application-layer QoS (Postgres/cgroup tuning) | Does not cover VMs or generic volumes; duplicates the stack. |
+| --- | --- |
+| tier = a `StorageClass` the tenant selects | Changing the tier would rebuild the volume (for Postgres the database), and the contract becomes a list of class names x replication. A `tier` field with per-backend mapping avoids this. |
+| Re-home tenant limits on the `tenant-quota` ResourceQuota | #48 (Accepted) deletes that object; use its reservation model. |
 | `VolumeAttributesClass` for in-place change | linstor-csi has no `ControllerModifyVolume`; proxmox-csi has it upstream but it is unwired in Cozystack and guest-only. |
+| nri-volume-qos pod-annotation / live-update PRs (#28/#29) | Declined upstream in their current form (2026-12-11, issue #38); #29 also applied to every CSI volume and let any pod author change limits. |
 | LINSTOR `sys/fs/blkio_throttle_*` | cgroup v1 only; Talos is cgroup v2. |
-| KubeVirt native iotune field | Rejected upstream repeatedly; a hook sidecar is the only VM path (Phase 3). |
