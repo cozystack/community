@@ -2,7 +2,7 @@
 
 - **Number:** `0012`
 - **Date:** `2026-10-23`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (the gather, the node pin and the avoided node, and template claims owned by the VMI) and [`0028`](./0028-a-gpuclaim-holds-through-a-gpuallocation-as-a-pvc-through-its-pv.md) (attachments recorded for ordered claims only, where a `claimName` entry can now name a template claim)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#pullrequestreview-5616164700)

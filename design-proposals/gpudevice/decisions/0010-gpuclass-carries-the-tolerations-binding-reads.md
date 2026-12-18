@@ -2,7 +2,7 @@
 
 - **Number:** `0010`
 - **Date:** `2026-10-23`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (in step 2, the node a bound claim keeps, the moves, rebinds and gathers, and the node a set of claims of several classes takes)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#pullrequestreview-5616164700)

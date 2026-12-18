@@ -2,7 +2,7 @@
 
 - **Number:** `0021`
 - **Date:** `2026-12-02`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (the binder, moves, `Lost` and the gather in the Consequences item on the hold mechanism for device-plugin classes)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#152`](https://github.com/cozystack/community/pull/152)

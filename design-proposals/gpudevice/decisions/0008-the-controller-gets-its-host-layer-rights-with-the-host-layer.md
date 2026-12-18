@@ -2,7 +2,7 @@
 
 - **Number:** `0008`
 - **Date:** `2026-10-20`
-- **Status:** Accepted; partly superseded by [`0026`](./0026-the-labeler-holds-the-node-label-right.md) (the holder of the node-label right)
+- **Status:** Accepted; partly superseded by [`0026`](./0026-the-labeler-holds-the-node-label-right.md) (the holder of the node-label right) and [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (the VMI deletion right and the `delete` right on pods of step 2, which only the moves and the pin used)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99)

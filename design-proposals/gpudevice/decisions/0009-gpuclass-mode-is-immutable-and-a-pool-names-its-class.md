@@ -2,7 +2,7 @@
 
 - **Number:** `0009`
 - **Date:** `2026-10-23`
-- **Status:** Accepted; partly superseded by [`0025`](./0025-a-worker-pool-loads-nvidia-modules-without-reading-its-class.md) (the chart reading the mode from the named class, a pool's worker template following from its class's mode, and a pool keeping its class's worker image until it renders again)
+- **Status:** Accepted; partly superseded by [`0025`](./0025-a-worker-pool-loads-nvidia-modules-without-reading-its-class.md) (the chart reading the mode from the named class, a pool's worker template following from its class's mode, and a pool keeping its class's worker image until it renders again) and [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (`claimSelector` in step 2)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#pullrequestreview-5616164700)

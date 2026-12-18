@@ -2,7 +2,7 @@
 
 - **Number:** `0002`
 - **Date:** `2026-10-21`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (the node binder among the parts of step 2 it turns on, and the usage records kept only for ordered claims)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99)

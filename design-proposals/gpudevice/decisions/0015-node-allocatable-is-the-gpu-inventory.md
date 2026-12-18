@@ -2,7 +2,7 @@
 
 - **Number:** `0015`
 - **Date:** `2026-10-27`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (in step 2, the lost capacity of a node, and, for launcher pods created from step 2 on, the use per tenant of class entries from the `Workload` records of virt-launcher pods)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#issuecomment-6445311702)
