@@ -23,7 +23,7 @@ Existing pools without a class keep their legacy Talos path and render unchanged
 
 ## Decisions
 
-- [0002. Existing pools migrate through the worker package controller, shipped before Kairos](./decisions/0002-existing-pools-migrate-through-the-worker-package-controller-before-kairos.md) — moves the migration ahead of Kairos instead of a later stage.
+- [0002. Existing pools move onto a class through a post-upgrade hook of the pool chart](./decisions/0002-existing-pools-move-onto-a-class-through-a-post-upgrade-hook-of-the-pool-chart.md) — replaces the later migration stage with a hook of the pool chart.
 - [0001. Worker pools carry no OS settings; a different OS profile is a different WorkerClass](./decisions/0001-worker-pools-carry-no-os-settings.md) — withdraws the tenant OS overrides of this proposal.
 
 ## Context

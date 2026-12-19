@@ -14,7 +14,7 @@ This proposal let a Talos pool override its class with `talos.*`, `kernelModules
 
 ## Decision
 
-Worker pools carry no OS settings, OS-neutral ones included. A WorkerClass is the whole OS profile of a pool, and a tenant who needs other settings names another class; the [worker-class-os-profile](../../worker-class-os-profile/README.md) proposal specifies migration and admission.
+Worker pools carry no OS settings, OS-neutral ones included. A WorkerClass is the whole OS profile of a pool, and a tenant who needs other settings names another class; the [worker-class-os-profile](../../worker-class-os-profile/README.md) proposal specifies admission.
 
 ## Why not the alternatives
 
@@ -24,7 +24,7 @@ Worker pools carry no OS settings, OS-neutral ones included. A WorkerClass is th
 
 ## Consequences
 
-Modules, sysctls, mirrors and image choices are published by the hoster as classes, and any tenant can name any of them, as with StorageClass. A tenant who needs one more module or a sysctl, for gVisor for example, waits for a class. The pools the migration moves get classes that carry their current settings instead of keeping those settings as overrides.
+Modules, sysctls, mirrors and image choices are published by the hoster as classes, and any tenant can name any of them, as with StorageClass. A tenant who needs one more module or a sysctl, for gVisor for example, waits for a class.
 
 ## Revisit if
 
