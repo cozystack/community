@@ -227,7 +227,7 @@ Each refusal message starts with a stable reason, so layers on top can translate
 
 ### Contract
 
-Other parts rely on four things. They are written down as a versioned contract in blockstor-csi, not only as tables in this document:
+Other parts rely on these items. They are written down as a versioned contract in blockstor-csi, not only as tables in this document:
 
 | Item | Written by | Read by |
 |---|---|---|
@@ -235,6 +235,7 @@ Other parts rely on four things. They are written down as a versioned contract i
 | Class label `encryption.cozystack.io/mode` | administrator | key controller, console |
 | Class annotation `encryption.cozystack.io/raw-ciphertext-class` | administrator | VM backup side |
 | Namespace label `namespace.cozystack.io/encryption-state` | tenant chart | node plugin, key controller |
+| Namespace labels `namespace.cozystack.io/encryption-mode` and `encryption-key-generation` | tenant chart | key controller |
 
 The contract comes with fixtures: valid and broken Secrets, classes and namespaces. The driver's CI runs each fixture through stage and checks the result and the reason. Each writer's CI checks that what it renders matches a valid fixture. A change on one side fails that side's CI, not someone else's e2e.
 
