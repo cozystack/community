@@ -41,15 +41,15 @@ NVIDIA's license server is either the Cloud License Service (CLS) or a Delegated
 
 The hoster's NVIDIA entitlement is the default. A vGPU class with a `license` supplies the hoster's token to each VM of the class in an entitled tenant. The hoster pays for the licenses and charges tenants through its own billing system.
 
-A tenant with its own NVIDIA entitlement uses a vGPU class without a `license` and configures licensing inside its guest. It still needs the platform's vGPU entitlement. Under the current guest contract, a BYOL image does not run the reference boot unit or script: the Linux unit selects an empty token directory without the platform disk, and the Windows script clears the default token folder. Supporting both modes with one reference image would require a separate change to the accepted contract.
+A tenant with its own NVIDIA entitlement uses a vGPU class without a `license` and configures licensing inside its guest. It still needs the platform's vGPU entitlement. Under the current guest contract, a BYOL image does not run the reference boot unit or script: the Linux unit selects an empty token directory without the platform CD-ROM, and the Windows script clears the default token folder. Supporting both modes with one reference image would require a separate change to the accepted contract.
 
 Both kinds of class can coexist. The hoster chooses per class; a change reaches a VM at its next start.
 
 ### 2. The token in the guest
 
-The disk labelled `GPULICENSE` and its Linux handling are defined in [section 6 of `gpudevice`](../gpudevice/README.md#license-delivery). The reference Linux boot unit follows that contract and preserves unrelated settings in `gridd.conf`.
+The CD-ROM labelled `GPULICENSE` and its Linux handling are defined in [section 6 of `gpudevice`](../gpudevice/README.md#license-delivery). The reference Linux boot unit follows that contract and preserves unrelated settings in `gridd.conf`.
 
-On Windows, the reference script empties `%SystemDrive%\Program Files\NVIDIA Corporation\vGPU Licensing\ClientConfigToken` at every boot, including boots without the disk. When the disk is present it copies the token there. After cleanup and any copy, it restarts the licensing service using NVIDIA's documented procedure. Windows keeps its other licensing settings in the registry; the disk's `gridd.conf` does not configure them. The persistent token and service ordering have the limitations described in Security.
+On Windows, the reference script empties `%SystemDrive%\Program Files\NVIDIA Corporation\vGPU Licensing\ClientConfigToken` at every boot, including boots without the CD-ROM. When a CD-ROM labelled `GPULICENSE` is present, it copies the token from it into that folder. After cleanup and any copy, it restarts the licensing service using NVIDIA's documented procedure. Windows keeps its other licensing settings in the registry; the CD-ROM's `gridd.conf` does not configure them. The persistent token and service ordering have the limitations described in Security.
 
 The Cozystack documentation supplies the reference Linux unit and Windows script, without anything from NVIDIA's packages. Platform tokens are not put in images, chart values or bootstrap data.
 
@@ -63,7 +63,7 @@ The platform's [usage records](../gpudevice/README.md#7-usage-records-catalog-an
 
 ### 5. Rotation and revocation
 
-Rotation and revocation follow [section 6 of `gpudevice`](../gpudevice/README.md#license-delivery) and [record 0018](../gpudevice/decisions/0018-a-vgpu-license-reaches-each-vm-as-a-secret-volume.md). Rotation reaches a guest through a new VMI, not a live update of its disk. Clearing entitlement prevents subsequent starts, but an immediate cut-off also requires stopping the tenant's vGPU VMs.
+Rotation and revocation follow [section 6 of `gpudevice`](../gpudevice/README.md#license-delivery) and [record 0018](../gpudevice/decisions/0018-a-vgpu-license-reaches-each-vm-as-a-secret-volume.md). Rotation reaches a guest through a new VMI, not a live update of its CD-ROM. Clearing entitlement prevents subsequent starts, but an immediate cut-off also requires stopping the tenant's vGPU VMs.
 
 Stuck leases can be released on the license server. Releasing a lease does not revoke a token that can check out another license. The hoster guide covers release limits, token expiry and the capacity needed during rotation.
 
@@ -86,13 +86,13 @@ Hosters get a licensing guide and reference scripts. Tenants on licensed classes
 
 ## Upgrade and rollback compatibility
 
-Rolling back `gpudevice` removes the license disk as its [rollback section](../gpudevice/README.md#upgrade-and-rollback-compatibility) describes. Linux guests following section 2 then boot unlicensed; Windows cleanup and any previously acquired license remain subject to the Security limitation below.
+Rolling back `gpudevice` removes the license CD-ROM as its [rollback section](../gpudevice/README.md#upgrade-and-rollback-compatibility) describes. Linux guests following section 2 then boot unlicensed; Windows cleanup and any previously acquired license remain subject to the Security limitation below.
 
 ## Security
 
 - A guest's administrator can read its token. Keeping it out of shared images prevents unentitled tenants from obtaining it by cloning an image, but does not prevent an entitled tenant from copying it. Server reachability restrictions and token expiry limit that exposure.
 - A tenant super-admin can mount its namespace's license copy into a VM. That remains within an entitled tenant.
-- On Windows, the token remains on the system disk between boots and can enter snapshots, clones and exports. The licensing service may read the previous boot's token before the cleanup script runs, including after a restart without the disk. No ordering guarantee or immediate release of a license acquired this way is established here. Cleanup and service restart do not provide the same stale-token protection as the Linux contract; rotation and revocation are weaker on Windows.
+- On Windows, the token remains on the system disk between boots and can enter snapshots, clones and exports. The licensing service may read the previous boot's token before the cleanup script runs, including after a restart without the CD-ROM. No ordering guarantee or immediate release of a license acquired this way is established here. Cleanup and service restart do not provide the same stale-token protection as the Linux contract; rotation and revocation are weaker on Windows.
 - BYOL tokens remain under the tenant's control.
 
 ## Failure and edge cases
@@ -105,7 +105,7 @@ Rolling back `gpudevice` removes the license disk as its [rollback section](../g
 
 ## Testing
 
-The platform's license copies and disk injection are tested with `gpudevice`. Reference script tests cover token placement, modes and cleanup with and without the disk, Linux service ordering, and preservation of unrelated configuration. Windows tests must cover persistent tokens and a service that has already started; they must not assume boot ordering.
+The platform's license copies and CD-ROM injection are tested with `gpudevice`. Reference script tests cover token placement, modes and cleanup with and without the CD-ROM, Linux service ordering, and preservation of unrelated configuration. Windows tests must cover persistent tokens and a service that has already started; they must not assume boot ordering.
 
 Manual validation on vGPU hosts covers first licensing, rotation followed by VMI restart, refused starts without entitlement, and an unreachable license server. This requires a GPU, driver and license that CI does not provide.
 
