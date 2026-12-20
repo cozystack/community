@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei, @lllamnyp`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/cozystack#4998`](https://github.com/cozystack/cozystack/pull/4998#pullrequestreview-5842083890)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#4998`](https://github.com/cozystack/cozystack/pull/4998) (classes sharing a resource name), [`cozystack/cozystack#5030`](https://github.com/cozystack/cozystack/pull/5030) (the snapshot, its policy and the class keys in `Workload` records)
 
 ## Context
 

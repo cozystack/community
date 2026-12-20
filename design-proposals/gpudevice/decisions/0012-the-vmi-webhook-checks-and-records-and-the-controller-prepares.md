@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#pullrequestreview-5616164700)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#5030`](https://github.com/cozystack/cozystack/pull/5030) (the VMI webhook's `gpus` entries, one per unit with the class's resource name); claims, the scheduling gate and the controller's placement: not yet
 
 ## Context
 

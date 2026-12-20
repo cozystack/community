@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#pullrequestreview-5616164700)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#4998`](https://github.com/cozystack/cozystack/pull/4998) (the field and the tolerations it admits), [`cozystack/cozystack#5013`](https://github.com/cozystack/cozystack/pull/5013) (`free` and `maxFreePerNode`), [`cozystack/cozystack#5030`](https://github.com/cozystack/cozystack/pull/5030) (the launcher pod's tolerations); binds, moves, rebinds and gathers in step 2: not yet
 
 ## Context
 
