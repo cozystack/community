@@ -2,7 +2,7 @@
 
 - **Number:** `0006`
 - **Date:** `2026-10-20`
-- **Status:** Accepted
+- **Status:** Superseded by [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99)

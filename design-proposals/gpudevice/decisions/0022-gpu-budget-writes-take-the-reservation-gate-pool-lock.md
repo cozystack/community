@@ -2,7 +2,7 @@
 
 - **Number:** `0022`
 - **Date:** `2026-12-08`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (in step 2, class entries as what a GPU budget counts)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#158`](https://github.com/cozystack/community/pull/158)

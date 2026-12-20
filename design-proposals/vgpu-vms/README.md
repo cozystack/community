@@ -59,7 +59,7 @@ A guest must reach the license server named by its token. The hoster chooses whe
 
 ### 4. Usage and the license count
 
-The platform's [usage records](../gpudevice/README.md#7-usage-records-catalog-and-licensing) describe GPU use per tenant while launcher pods exist. The license server counts licensed clients under NVIDIA's terms, including leases that outlive stopped VMs. Cozystack does not read the license server. The hoster reconciles its counts with tenant usage in its billing system; a BYOL tenant accounts for its own licenses.
+The platform's [usage records](../gpudevice/README.md#7-usage-records-catalog-and-licensing) describe GPU use per tenant while launcher pods exist. For launcher pods created from step 2 on, the GPUs of class and claim entries are in the record of their claim instead, while the claim is `Bound`, a stopped VM's claims included, and only raw-name GPUs stay in the records of launcher pods; how pods that run across the turn-on of step 2 or through its rollback are recorded is an open question of `gpudevice` ([section 9 of `gpudevice`](../gpudevice/README.md#9-step-2-holding-gpus), [record 0027](../gpudevice/decisions/0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md)). The license server counts licensed clients under NVIDIA's terms, including leases that outlive stopped VMs. From step 2 on a claim's record outlives a stopped VM too, and the two count different things: GPUs held and licenses leased. Cozystack does not read the license server. The hoster reconciles its counts with tenant usage in its billing system; a BYOL tenant accounts for its own licenses.
 
 ### 5. Rotation and revocation
 

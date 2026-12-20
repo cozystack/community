@@ -2,7 +2,7 @@
 
 - **Number:** `0016`
 - **Date:** `2026-10-27`
-- **Status:** Superseded by [`0021`](./0021-holding-stays-with-gpuclaim-without-vm-scoped-claims.md)
+- **Status:** Accepted; partly superseded by [`0021`](./0021-holding-stays-with-gpuclaim-without-vm-scoped-claims.md) (the trigger that would move holding to DRA) and [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (the node binding)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#pullrequestreview-5653244822)

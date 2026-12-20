@@ -2,7 +2,7 @@
 
 - **Number:** `0011`
 - **Date:** `2026-10-23`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0028`](./0028-a-gpuclaim-holds-through-a-gpuallocation-as-a-pvc-through-its-pv.md) (the owner of a GPU usage record, which is the claim's `GPUAllocation` instead of the `GPUClaim`)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#pullrequestreview-5616164700)

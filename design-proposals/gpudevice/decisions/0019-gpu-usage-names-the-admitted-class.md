@@ -2,7 +2,7 @@
 
 - **Number:** `0019`
 - **Date:** `2026-11-10`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (for launcher pods created from step 2 on, the launcher pod's `Workload` reporting the GPUs of class entries)
 - **Deciders:** `@lexfrei, @lllamnyp`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/cozystack#4998`](https://github.com/cozystack/cozystack/pull/4998#pullrequestreview-5842083890)

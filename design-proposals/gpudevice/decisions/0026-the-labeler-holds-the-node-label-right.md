@@ -2,7 +2,7 @@
 
 - **Number:** `0026`
 - **Date:** `2026-12-15`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0027`](./0027-a-gpuclaim-holds-a-count-of-a-class-not-a-place-on-a-node.md) (the VMI deletion right shipping with step 2)
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#160`](https://github.com/cozystack/community/pull/160)
