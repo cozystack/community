@@ -14,8 +14,8 @@ Which Talos versions work follows from the Kubernetes range and Talos's own supp
 ## Scope and related proposals
 
 - This proposal covers the management cluster only. Tenant Kubernetes (`packages/apps/kubernetes`, `packages/apps/kubernetes-nodes`, the Cluster API Talos bootstrap provider, the worker images) is unchanged; making tenant workers OS-neutral is the subject of [`kairos-tenant-worker-pools`](../kairos-tenant-worker-pools/).
-- The move from variants to host parameters (Design §2) needs a blocking migration that writes values. If [`platform-migrations`](../platform-migrations/) has landed by then, it uses that engine; otherwise the current numbered migrations.
-- Removing the `-generic` names depends on a separate fix in cozystack, filed as its own issue. Today the operator builds ExternalArtifact names as `<source>-<variant>-<component>` (`internal/operator/package_reconciler.go`), so renaming a variant points every HelmRelease of that package at a new chartRef. The `networking.acknowledgeVariantChange` guard compares variant names rather than what the variants install, so a rename that changes nothing reads as a CNI switch. The fix drops the variant from artifact names and makes the guard compare installed components. Until it lands, the `-generic` names stay as deprecated aliases.
+- There is no value migration (see Upgrade), so nothing here depends on [`platform-migrations`](../platform-migrations/).
+- The operator builds ExternalArtifact names as `<source>-<variant>-<component>` (`internal/operator/package_reconciler.go`), and the `networking.acknowledgeVariantChange` guard compares variant names rather than what the variants install. Both stay as they are: removing the `-generic` names goes through the existing guard (see Upgrade). Changing them is a separate cleanup.
 - talm, boot-to-talos and ansible-cozystack live in their own repositories. They implement the requirements for their OS; their own version support is out of scope.
 - `packages/apps/tcp-balancer` has an undocumented `kubernetesAndTalos` section that forwards ports 6443 and 50000. It belongs to a tenant application and is left to a change of its own.
 - Deferred: a preflight that checks the requirements on a live cluster before installation. The requirements are written so that such a check can be built on them later.
@@ -60,7 +60,7 @@ Everything else in the charts that mentions Talos is a comment explaining a valu
 
 - The documentation has one requirements page for the management cluster: the Kubernetes version range, cluster settings and node requirements, every entry naming the component that needs it. The talm preset, ansible-cozystack and the per-distribution guides link to it instead of restating it.
 - No chart installed on the management cluster branches on whether the host runs Talos. Each difference the charts need between Talos and other hosts is a parameter named after the property it describes.
-- There is one bundle per profile (`isp-full`, `isp-slim`) and one networking variant per CNI choice. The `-generic` names are removed once the artifact naming fix in Scope has landed; until then they are aliases that render the same.
+- There is one bundle per profile (`isp-full`, `isp-slim`) and one networking variant per CNI choice. The `-generic` names are removed.
 - An existing cluster has a documented upgrade path.
 - Each release states its supported Kubernetes range, with a written record of how both bounds were determined.
 - The repository builds and publishes no Talos artifacts. The documentation explains how to get any Talos version with the extensions Cozystack needs from Image Factory.
@@ -84,43 +84,47 @@ A page in the Cozystack documentation lists what the cluster under Cozystack mus
 
 1. **Kubernetes.** The supported version range (§4). No CNI, kube-proxy, ingress controller or storage provisioner installed by the distribution. The cluster domain equal to `networking.clusterDomain` in the platform values. On `isp-full`, pod and service CIDRs equal to `networking.podCIDR` and `serviceCIDR`; on `isp-slim`, node pod CIDR allocation enabled.
 2. **API server endpoint.** An address that host-network pods can reach before any CNI runs: a node-local proxy (KubePrism on Talos), a load balancer or a virtual IP. It is set as `networking.apiServerHost`/`apiServerPort` (§2).
-3. **Kernel.** A minimum version and cgroup v2. The minimum is the highest of those declared by Cilium, Open vSwitch (Kube-OVN), DRBD 9, ZFS and KubeVirt. It is worked out in Phase 1 and recorded with its sources.
+3. **Kernel.** A minimum version, and cgroup v2 mounted at `/sys/fs/cgroup`. Kubernetes does not ensure cgroup v2 on its own: on 1.34 the kubelet still starts on cgroup v1 by default (`failCgroupV1: false`). The minimum version is the highest of those declared by Cilium, Open vSwitch (Kube-OVN), DRBD 9, ZFS and KubeVirt. It is worked out in Phase 1 and recorded with its sources.
 4. **Node.** Kernel modules that must be loadable, each with its consumer: `openvswitch` (Kube-OVN), `drbd` and `drbd_transport_tcp` (LINSTOR replication), `zfs` and `spl` (ZFS storage pools), `vfio_pci` and `vfio_iommu_type1` (device passthrough), `br_netfilter`. Sysctls, each with its consumer. Host packages and services only where a named feature needs them. The generic guide's open-iscsi and multipath-tools have no counterpart on Talos, which runs the whole platform without them, so either a feature claims them in Phase 1 or they are dropped.
-### 2. Host parameters instead of variants
+
+### 2. Parameters instead of variants
 
 The API server endpoint already has parameters: `networking.apiServerHost` and `apiServerPort` in the platform values, `cozystack.apiServerHost` and `apiServerPort` in the installer. On Talos they are set to `localhost` and `7445`, and the `talos` variant stops being the way to say so.
 
-The other differences go into a new `host` block of the platform values, which the bundle passes to the components that need it:
+Each other difference becomes a parameter next to the component that reads it, in the platform values block that already configures that component:
 
 ```yaml
-host:
-  # The host already mounts cgroup2 here, so Cilium does not mount its own.
-  # Empty: Cilium mounts it (today's generic behaviour).
-  cgroupRoot: /sys/fs/cgroup
+networking:
+  # Already present. Talos: localhost and 7445 (KubePrism).
+  apiServerHost: localhost
+  apiServerPort: 7445
   # containerd applies an AppArmor profile to containers (Ubuntu, Debian).
   # true: Cilium's nsenter containers run unconfined.
   appArmor: false
-  # systemd runs on the host. false: LINSTOR drops the systemd mounts and
-  # drbd-shutdown-guard.
-  systemd: false
+storage:
   # Where the DRBD module comes from. host: the OS provides it.
   # satellite: piraeus builds or loads it (drbd-module-loader).
   drbdModule: host
+  # systemd runs on the host. false: the LINSTOR satellite drops the
+  # systemd mounts and drbd-shutdown-guard.
+  systemd: false
   # Writable directory for LVM metadata backups.
   lvmDir: /var/etc/lvm
 ```
 
-These are the Talos values. A kubeadm cluster on Ubuntu sets `cgroupRoot` empty, `appArmor: true`, `systemd: true`, `drbdModule: satellite` and `lvmDir: /etc/lvm`. The names are a starting point for review; the rule behind them is not. A parameter describes something about the host that an administrator can check, and none of them asks which distribution the host runs.
+These are the Talos values. A kubeadm cluster on Ubuntu sets its own API server address, `appArmor: true`, `drbdModule: satellite`, `systemd: true` and `lvmDir: /etc/lvm`. The names are a starting point for review; the rule behind them is not. A parameter describes something an administrator can check on the host, lives with the component that reads it, and does not ask which distribution the host runs. The documentation gives the values for Talos and for every other distribution it covers; the charts carry no preset for any of them.
 
-Each parameter either has a default that is right for a mainstream systemd distribution or is required. None defaults to Talos. The API server endpoint stays required, as it is on the generic variant today.
+The parameters have no defaults and are required. A missing one fails the render with a message naming it, so a cluster never falls back to values meant for another host. The API server endpoint keeps its current fallback to `publishing.apiServerEndpoint`.
+
+Cilium needs cgroup v2 on the host. Today the Talos branch points it at the existing mount (`cgroup.autoMount.enabled: false`, `cgroup.hostRoot: /sys/fs/cgroup`), and the generic branch lets its `mount-cgroup` init container mount a second copy at `/run/cilium/cgroupv2`. With cgroup v2 at `/sys/fs/cgroup` in the requirements (§1), the Talos setting works on every host, so it becomes the only one and needs no parameter. That also removes `mount-cgroup` and its AppArmor annotation. Whether a live generic cluster switches its cgroup root cleanly is checked on a generic stand during implementation; if it does not, the setting comes back as a parameter.
 
 Changes in the charts:
 
-- The installer drops the `talos` and `generic` values of `cozystackOperator.variant` and takes `cozystack.apiServerHost`/`apiServerPort` on every cluster that has no CNI yet. `hosted` stays, because it describes a cluster that already has a CNI and reaches the API server through its Service.
-- `isp-full` and `isp-slim` read `host` and the endpoint. `isp-full-generic` and `isp-slim-generic` become deprecated aliases that render the same as them, and are removed after the artifact naming fix (Scope).
-- The `-generic` networking variants load the same values files as their main counterparts, with the differences arriving as values from the bundle, and are removed after the same fix.
-- `values-talos.yaml` in Cilium, cozyplane and cozyplane-kpr is removed; the endpoint and cgroup settings come from the platform values.
-- LINSTOR replaces `talos.enabled` with `host.systemd`, `host.drbdModule` and `host.lvmDir`, each removing only its own part of today's `satellites-talos.yaml`. `talos.gracefulShutdown` becomes `gracefulShutdown`. `drbd.enabled: false` then needs `drbdModule: host` rather than Talos, which resolves cozystack#4092.
+- The installer drops the `talos` and `generic` values of `cozystackOperator.variant` and requires `cozystack.apiServerHost`/`apiServerPort` on every cluster that has no CNI yet. `hosted` stays, because it describes a cluster that already has a CNI and reaches the API server through its Service.
+- `isp-full` and `isp-slim` read these parameters. `isp-full-generic` and `isp-slim-generic` are removed from the operator's list of platform variants.
+- The `-generic` networking variants are removed; the differences arrive as values from the bundle.
+- `values-talos.yaml` in Cilium, cozyplane and cozyplane-kpr is removed; the endpoint comes from the platform values, and the cgroup setting is the same on every host. `values-apparmor.yaml` loses the `mount-cgroup` annotation and applies when `networking.appArmor` is true.
+- LINSTOR replaces `talos.enabled` with `storage.systemd`, `storage.drbdModule` and `storage.lvmDir`, each removing only its own part of today's `satellites-talos.yaml`. `talos.gracefulShutdown` becomes `gracefulShutdown`. `drbd.enabled: false` then needs `drbdModule: host` rather than Talos, which resolves cozystack#4092.
 
 Code may still detect a distribution to collect diagnostics: `hack/cozyreport.sh` reads Talos nodes through `talosctl` and can keep doing so. It may not choose configuration by it.
 
@@ -165,29 +169,30 @@ Removed along with the build:
 The install section is rebuilt around the requirements:
 
 1. **Requirements:** the page from §1.
-2. **Prepare a cluster.** "I already have one", with a checklist per distribution (k3s, kubeadm, RKE2) and the `host` values each needs. "Build one on Talos", with Image Factory, talm, boot-to-talos, ISO and PXE. Later Kairos or anything else, next to them.
-3. **Install Cozystack:** one page for every path, which takes the `host` values from step 2.
+2. **Prepare a cluster.** "I already have one", with a checklist per distribution (k3s, kubeadm, RKE2) and the values from §2 each needs. "Build one on Talos", with Image Factory, talm, boot-to-talos, ISO and PXE. Later Kairos or anything else, next to them.
+3. **Install Cozystack:** one page for every path, which takes the values from step 2.
 
 Provider pages (Hetzner, Oracle Cloud, servers.com) become examples of step 2. Talos-only how-tos such as KubeSpan move under the Talos guide.
 
 ## User-facing changes
 
-- Platform values gain the `host` block. `cozystackOperator.variant: talos|generic`, the `-generic` bundles and LINSTOR's `talos.*` values are deprecated and later removed.
+- Platform values gain the parameters from §2 under `networking` and `storage`, all required. `cozystackOperator.variant: talos|generic`, the `-generic` bundles and networking variants, and LINSTOR's `talos.*` values are removed.
 - `ghcr.io/cozystack/cozystack/talos` and `cozystack-nocloud` get no new tags; existing tags stay. Releases no longer carry ISO, disk, kernel or initramfs assets. The documentation points at Image Factory instead.
 - bootbox leaves the catalogue.
 - `talos-log-collector` is replaced by the node log collector, under a new package name.
 - The install documentation is reorganised as described in §6.
-- Administrators take part in the switch. They replace `variant: talos` or `generic` in the installer values, check the `host` values the migration wrote (or set them, if the fallback script is used), and point the Talos installer image at Image Factory at their next Talos upgrade. Once the `-generic` names are removed, GitOps repositories that name them change too.
+- Administrators take part in the switch. Before upgrading they write the §2 parameters into the platform Package and replace `variant: talos` or `generic` in the installer values with `cozystack.apiServerHost`/`apiServerPort`. On a `-generic` bundle they also switch `spec.variant` to the main name and set `networking.acknowledgeVariantChange`. At their next Talos upgrade they point the installer image at Image Factory.
 
 ## Upgrade and rollback compatibility
 
-- A blocking migration writes `host` and endpoint values from what the cluster runs today. A Talos bundle gets the Talos values from §2. A `-generic` bundle keeps its configured endpoint and gets the generic values. The migration renames nothing. Values the administrator set explicitly win, and the migration is idempotent.
+- There is no value migration. Platform migrations run as a pre-upgrade hook of the platform chart, and Helm renders the release before it runs hooks, so values a migration writes into the Package reach the platform only at the next reconcile. The upgrade that ships this change would already have rendered the bundles without them.
+- The administrator writes the parameters into the platform Package before the upgrade, following the upgrade guide, which gives the values for Talos and for generic hosts. If one is missing, the render fails with a message naming it, nothing is applied and the previous release keeps running.
+- A cluster on `isp-full-generic` or `isp-slim-generic` switches `spec.variant` to `isp-full` or `isp-slim` in the same edit and sets `networking.acknowledgeVariantChange` to its new networking variant (`kubeovn-cilium`, `cilium` or `cozyplane`), as the existing guard requires. Because artifact names include the variant, the platform and networking HelmReleases get a new chartRef and are upgraded with the same manifests.
+- `values-isp-full-generic.yaml` also enables `cozystack.backupstrategy-controller`. Whether `isp-full` emits it on its own is checked before the upgrade guide is written; if it does not, the guide adds it.
 - Components whose rendered values change roll out on upgrade; the release notes list them.
-- The installer's values belong to the administrator's Helm release, which a platform migration does not touch. For one minor release the installer translates `variant: talos` into `apiServerHost: localhost` and `apiServerPort: 7445`, and `generic` into the values it already requires, and warns. After that it refuses them, which gives GitOps repositories a release to catch up.
-- The `-generic` bundle and networking variant names keep working as aliases until the artifact naming fix has landed. Once artifact names no longer depend on the variant, renaming them changes no chartRef, and a migration can rename them.
-- If designing the migration holds up review of the rest, it moves to a follow-up, and existing clusters get a one-off script under `hack/` that writes the same values.
+- The installer's values belong to the administrator's Helm release. An installer upgrade that still passes `variant: talos` or `generic` is refused with a message pointing at the upgrade guide.
 - Talos clusters move to Image Factory at their next Talos upgrade by changing the installer image. The extensions are the same; `talosctl get extensions` additionally lists a `schematic` entry.
-- Rolling back to the previous release: bundle names do not change, so only the `host` block matters. Whether the older charts' schemas accept it is checked during implementation; if they do not, the rollback procedure removes it.
+- Rolling back to the previous release: the administrator restores the Package spec from before the upgrade (variant name and values) and the previous installer values.
 - The bootbox removal and the log collector rename follow `docs/deprecating-applications.md`, so existing instances are not left without an artifact.
 
 ## Security
@@ -199,17 +204,18 @@ Talos images are built by Image Factory instead of our CI. Both run the Sidero i
 ## Failure and edge cases
 
 - API server endpoint missing on a fresh install: the installer refuses to render and names the parameter.
-- `drbdModule: host` on a host without the module: the satellite never becomes ready. The parameter description and the requirements page say how to check (`modinfo drbd`).
-- `appArmor: false` on a host whose containerd applies the AppArmor profile: Cilium's init containers crash on a ptrace denial, as they do today when a Talos bundle is installed on Ubuntu. The requirements page names the symptom.
-- An administrator overrode Cilium's `k8sServiceHost` in component values: the override still wins; the migration does not touch component values.
+- `storage.drbdModule: host` on a host without the module: the satellite never becomes ready. The parameter description and the requirements page say how to check (`modinfo drbd`).
+- `networking.appArmor: false` on a host whose containerd applies the AppArmor profile: Cilium's init containers crash on a ptrace denial, as they do today when a Talos bundle is installed on Ubuntu. The requirements page names the symptom.
+- An administrator overrode Cilium's `k8sServiceHost` in component values: the override still wins.
 - Kubernetes older than the lower bound: Helm refuses the installer chart.
 - Kubernetes newer than the upper bound: see open questions.
-- The migration runs twice: the second run is a no-op.
+- A parameter is missing on upgrade: the render fails and names it; the previous release keeps running.
+- `spec.variant` switched from a `-generic` name without `networking.acknowledgeVariantChange`: the existing guard refuses the render and says what to set.
 
 ## Testing
 
-- helm-unittest for each chart that takes the new values (installer, platform bundles, Cilium, cozyplane, cozyplane-kpr, LINSTOR), covering both the Talos and the generic values.
-- A migration test over both kinds of cluster that checks the values it writes and that a second run is a no-op.
+- helm-unittest for each chart that takes the new values (installer, platform bundles, Cilium, cozyplane, cozyplane-kpr, LINSTOR), covering both the Talos and the generic values, and a failing render without each required parameter.
+- Before the release, an existing Talos cluster and an existing generic cluster are upgraded on dev stands by following the upgrade guide and nothing else. The generic one also shows whether Cilium switches its cgroup root cleanly (§2).
 - e2e keeps its Talos container substrate, with the Talos values now set explicitly instead of inherited from a default.
 - If the removed-API check is scripted, it runs in the existing unit-test lane and fails when a rendered manifest uses an API missing at either bound.
 - Before the release that restructures the documentation, one Talos and one kubeadm installation are done by following the new pages and nothing else.
@@ -218,9 +224,8 @@ Talos images are built by Image Factory instead of our CI. Both run the Sidero i
 
 0. **Now, no code.** A documentation page on getting Talos from Image Factory with the schematic above. It works immediately, both for new installs and for upgrades of existing clusters.
 1. **Requirements.** The requirements page, the kernel minimum, and the Kubernetes range with the audit behind it. The first version is written from the three lists that exist today (the talm preset, the generic Kubernetes guide, ansible-cozystack): each entry is attributed to the component that needs it or dropped. Then those three are changed to follow the page and link to it.
-2. **Parameters.** The `host` block and the migration that writes it. The installer's old variant values are translated with a warning, and the `-generic` names keep working as aliases.
+2. **Parameters.** The parameters from §2, the upgrade guide, and the removal of the `-generic` names and of `variant: talos|generic`, in one release.
 3. **Removal.** The Talos build and its CI, bootbox, the log collector replacement, the documentation restructure. By then Talos users have had the Phase 0 page for at least one release.
-4. **Next minor.** The installer's old variant values are refused. The `-generic` names are removed once the artifact naming fix (Scope) has landed.
 
 Phases 0 and 1 do not depend on the rest.
 
@@ -231,13 +236,18 @@ Phases 0 and 1 do not depend on the rest.
 3. Where do the requirements live: a versioned page on the website, or a file in the cozystack repository that the website renders and that a future preflight or the talm preset can read?
 4. bootbox: retire it, or move it to a repository of its own for those who want a PXE server image?
 5. Host logs on every OS (§3): add a journald source to the Vector DaemonSet that `talos-log-collector` already runs, or move host logs into the Fluent Bit of `monitoring-agents` so that a node runs one collector?
-6. Which `host` parameters get a default on a fresh install, and which are required?
 
 ## Alternatives considered
 
 **Keep our Talos build and publish one per supported Talos minor.** This would solve the "fix only on 1.13" case. The price is a multiplied build, more CI time and more release assets, all to produce what Image Factory already serves from the same imager and extensions.
 
 **Keep `talos` and `generic` as they are.** A new distribution would most likely fit `generic`, so this costs nothing when one is added. It does keep Talos as a special case in every chart that branches on it, and it keeps the host properties tied into two fixed sets that cannot be mixed, as cozystack#4092 shows. Parameters remove both, and there are only a few of them, all already known.
+
+**Keep `variant: talos` as a preset over the parameters.** One value would set everything Talos needs, with explicit values still winning. It keeps a distribution name in the charts and invites a preset for every other distribution. Installing Kubernetes and Cozystack takes many settings either way, so one preset saves an adopter little. The documentation gives the Talos values as a ready block instead.
+
+**Migrate the values with a platform migration.** Migrations run as a pre-upgrade hook of the platform chart, after Helm has rendered the release, so the values would reach the platform only at the next reconcile. The upgrade itself would render without them, falling back to defaults meant for another host or failing before the migration runs.
+
+**Keep the `-generic` names as permanent aliases.** They would render the same as the main names, so nobody would have to rename anything. The price is duplicated variants in the operator and in `sources/networking.yaml` for good, and names that keep saying a host is not Talos. Renaming takes two lines in the Package edit the administrator makes for the parameters anyway.
 
 **Detect the host OS and configure automatically.** Reading `node.status.nodeInfo.osImage` would put the distribution's name back into the charts and would guess wrong on derivatives. It is also not available at render time without a `lookup` against a cluster that may have no nodes yet. Explicit values can be tested.
 
