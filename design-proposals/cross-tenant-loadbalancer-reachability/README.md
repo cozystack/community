@@ -145,8 +145,8 @@ project, as it is from the Internet and as it already is for a VM.
   are reachable by whatever address leads to them (public IP, ClusterIP or pod
   IP); a policy on the translated destination cannot tell these apart
   (Security).
-- Opt-in is set by the platform only: one platform-wide switch, and a label
-  set by the platform's charts and controllers.
+- Opt-in is set by the platform only: one platform-wide switch, two budget
+  values, and a label set by the platform's charts and controllers.
 - A Service that carries `loadBalancerSourceRanges` is not opened by this
   change.
 - The VM mode is unchanged.
@@ -302,11 +302,16 @@ Two things are not labelled by the chart change alone.
 
 **Worker pools roll once.** A label in the machine template changes the
 template, so its name hash changes and every worker pool of every tenant
-cluster rolls once, with the pool's usual strategy: one extra worker at a time
-(`maxSurge: 1`), and no worker removed before its replacement is ready
-(`maxUnavailable: 0`), except pools with passed-through GPUs, which lose one
-worker at a time. The upgrade notes of the release that brings the label say
-so. If that release already rolls workers (a Talos or Kubernetes version
+cluster rolls once, with the pool's own strategy: one extra worker at a time
+(`maxSurge: 1`), and by default no worker removed before its replacement is
+ready (`maxUnavailable: 0`). Pools with passed-through GPUs default to 1 and
+lose one worker at a time, and a tenant can set `maxUnavailable` on any pool of
+`kubernetes-nodes`. With 0, the roll needs room for one extra VM: a pool whose
+tenant is at its quota, or a cluster without the capacity, stalls with the new
+Machine Pending until room is made or `maxUnavailable` is set to 1. The old
+workers keep running meanwhile, so the cluster loses nothing, but that pool
+does not match the grant until it has rolled. The upgrade notes of the release
+that brings the label say all of this. If that release already rolls workers (a Talos or Kubernetes version
 bump), the label rides along at no extra cost. Until a pool has rolled, its old
 workers do not match the grant: cross-tenant traffic that lands on them is
 dropped, as it is today.
