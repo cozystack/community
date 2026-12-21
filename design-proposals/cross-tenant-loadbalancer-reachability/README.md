@@ -14,8 +14,9 @@ tenant's pod and the connection is dropped.
 Each published Service carries one generic label, and a reconciler in
 cozystack-controller renders one Cilium policy per labelled `LoadBalancer`
 Service. The policy lets every tenant reach the backends of that Service, on
-the backend ports its EndpointSlices list. The platform names no application,
-and there is no new datapath.
+the backend ports its EndpointSlices list. The reconciler reads only
+cozystack's own labels and the Service's EndpointSlices: it names no
+application and no provider, and there is no new datapath.
 
 The same reconciler covers the applications published with `external`, the
 ingress controllers, endpoint attachments, and the Services of tenant
@@ -36,7 +37,9 @@ one is verified.
   documented there as legacy. The attachment controller sets the label itself
   (Endpoint attachments).
 - **Follows:** the platform design principles (cozystack/community#140),
-  principle 1: the platform names no application.
+  principle 1: the platform names no application. The reconciler matches only
+  `networking.cozystack.io/*` labels; the Kubernetes application sets them on
+  its own objects.
 - **Related:** `design-proposals/external-database-exposure` — databases move
   towards Gateway API TLS-passthrough. This proposal covers the per-release
   `LoadBalancer` Services that remain, and the Services tenants create inside
@@ -243,41 +246,90 @@ policy needs is on the objects, though:
   kubevirt-eps-controller copies those ports into the EndpointSlices
   (`reconcileByAddressType`; both in kubevirt/cloud-provider-kubevirt at the
   pinned `a0acf33`).
-- **Backends.** The CCM labels the infra Service with
-  `cluster.x-k8s.io/cluster-name`, and the cluster's virt-launcher pods carry
-  the same label and `cluster.x-k8s.io/role: worker`. This pair is the
-  selector the CCM itself sets when it is not configured as selectorless.
+- **Backends.** The cluster's workers. The reconciler finds them by a pair of
+  cozystack labels, not by the labels of the CCM or of Cluster API, which only
+  this application has and which would change with its providers.
 
-For a selectorless Service that carries `cluster.x-k8s.io/cluster-name`, the
-reconciler renders the same policy with `toEndpoints` in place of
-`toServices`:
+The Kubernetes application sets the pair itself, with the release name as
+value:
+
+- on the infra Service, through the CCM's `infraLabels` in
+  `packages/apps/kubernetes/templates/cloud-config.yaml`:
+  `networking.cozystack.io/cross-tenant: "true"` and
+  `networking.cozystack.io/cross-tenant-backends: <release>`;
+- on the worker pods, through
+  `virtualMachineTemplate.spec.template.metadata.labels` in the
+  `KubevirtMachineTemplate` of `packages/apps/kubernetes-nodes`:
+  `networking.cozystack.io/cross-tenant-backends: <release>`. KubeVirt puts the
+  labels of that template on the virt-launcher pod; Cluster API adds its own
+  labels to the template rather than replacing it, which the application's
+  e2e checks.
+
+For a selectorless Service that carries both labels, the reconciler renders
+the same policy with `toEndpoints` in place of `toServices`:
 
 ```yaml
   egress:
   - toEndpoints:
     - matchLabels:
         k8s:io.kubernetes.pod.namespace: <namespace>
-        k8s:cluster.x-k8s.io/cluster-name: <the Service's label>
-        k8s:cluster.x-k8s.io/role: worker
+        k8s:networking.cozystack.io/cross-tenant-backends: <the Service's value>
     toPorts:
     - ports:            # NodePorts, from the EndpointSlices
       - port: "32655"
         protocol: TCP
 ```
 
+The reconciler knows nothing about Cluster API, the CCM or KubeVirt: a
+selectorless Service names its backends by that label, in its own namespace.
+Any other selectorless Service is skipped. Another application that publishes
+selectorless Services can use the same pair.
+
 The grant covers all workers of that cluster rather than only the addresses in
 the EndpointSlices. A NodePort belongs to one Service in the whole tenant
 cluster, so on every worker that port is this Service; and the policy does not
 change when the backends move to another worker. NodePorts of Services that are
-not `LoadBalancer` stay closed. Any other selectorless Service is skipped.
+not `LoadBalancer` stay closed. Only workers carry the label, so the grant
+never reaches another pod of the tenant namespace.
 
-The label comes from the CCM's `infraLabels`, which
-`packages/apps/kubernetes/templates/cloud-config.yaml` already sets, so this
-needs no CCM patch. The CCM copies a tenant Service's annotations onto the
-infra Service but not its labels, so a tenant can neither set nor forge it.
-The CCM writes labels only when it creates the infra Service, so existing ones
-get the label from a platform migration, which changes nothing while the
-switch is off.
+The CCM copies a tenant Service's annotations onto the infra Service but not
+its labels, so a tenant can neither set nor forge the pair. Tenants cannot set
+pod labels in their namespace either.
+
+#### Getting the labels onto existing objects
+
+Two things are not labelled by the chart change alone.
+
+**Worker pools roll once.** A label in the machine template changes the
+template, so its name hash changes and every worker pool of every tenant
+cluster rolls once, with the pool's usual strategy: one extra worker at a time
+(`maxSurge: 1`), and no worker removed before its replacement is ready
+(`maxUnavailable: 0`), except pools with passed-through GPUs, which lose one
+worker at a time. The upgrade notes of the release that brings the label say
+so. If that release already rolls workers (a Talos or Kubernetes version
+bump), the label rides along at no extra cost. Until a pool has rolled, its old
+workers do not match the grant: cross-tenant traffic that lands on them is
+dropped, as it is today.
+
+**Infra Services created before the CCM reloads its config.** The CCM reads
+`infraLabels` only at startup (`kubevirtCloudProviderFactory` in
+`pkg/provider/cloud.go` at `a0acf33`) and writes labels only when it creates an
+infra Service. The Kubernetes chart closes the window in two steps, both in
+the application:
+
+1. `packages/apps/kubernetes/templates/kccm/manager.yaml` gets a
+   `checksum/cloud-config` annotation on its pod template, so a change of the
+   cloud-config restarts the CCM in the same upgrade. It has none today, so a
+   change of the ConfigMap alone does not restart it.
+2. A post-install and post-upgrade hook Job of the Kubernetes chart, like the
+   existing `oidc-rbac-job.yaml`, waits until no CCM pod of the previous
+   revision is left, then labels every infra Service of the cluster that lacks
+   the pair. From then on the running CCM sets the labels itself. The Job runs
+   on every upgrade, so it is idempotent and also repairs a Service labelled
+   by hand.
+
+No platform migration is involved: each Kubernetes application labels its own
+Services when it is upgraded, after its own CCM has restarted.
 
 #### Lab check
 
@@ -286,8 +338,10 @@ mode (three nodes). A one-replica HTTP server in a tenant cluster was published
 by two `LoadBalancer` Services, eTP `Local` and eTP `Cluster`, and by a third
 Service of type `NodePort` as a control. Clients were one pod per node in
 another namespace, whose egress policy allowed `world` and its own namespace,
-as a tenant's does. The policies were written by hand in the shape above, with
-`endpointSelector` narrowed to the client namespace.
+as a tenant's does. The policies were written by hand, with `endpointSelector`
+narrowed to the client namespace. Their `toEndpoints` selected the workers by
+the Cluster API labels the pods already carried, since the backends label does
+not exist yet; it selects the same pods.
 
 | Destination, from each of the three nodes | Without the policies | With them |
 |---|---|---|
@@ -328,7 +382,7 @@ the Service is each application's to test. Inventory read on `main` at
 | tcp-balancer | `<r>-haproxy` | chart, `tcp-balancer/templates/service.yaml` |
 | vpn | `<r>-vpn`, when `externalIPs` is empty | chart, `vpn/templates/service.yaml`, `LoadBalancer` branch only |
 | ingress | the controller's Service | `packages/extra/ingress/templates/nginx-ingress.yaml`, `controller.service.labels` |
-| kubernetes | every `LoadBalancer` Service of the tenant cluster | `infraLabels` in `kubernetes/templates/cloud-config.yaml`, see below |
+| kubernetes | every `LoadBalancer` Service of the tenant cluster | `infraLabels` in `kubernetes/templates/cloud-config.yaml`, and the backends label on the workers in `kubernetes-nodes`, see above |
 | **rabbitmq** | `<r>` | **none verified**, see below |
 
 **rabbitmq stays broken for now.** `RabbitmqCluster.spec.service` takes
@@ -378,8 +432,10 @@ administrator:
 | Platform value | Type, default | Carried as | Effect |
 |---|---|---|---|
 | `networking.crossTenantLoadBalancer.enabled` | bool, `false` | `cozystackController.crossTenantLoadBalancer.enabled` on the cozystack-controller component, from `packages/core/platform/templates/bundles/system.yaml` | runs the reconciler |
+| `networking.crossTenantLoadBalancer.maxEntries` | int, `4096` | `cozystackController.crossTenantLoadBalancer.maxEntries` | global budget (Security) |
+| `networking.crossTenantLoadBalancer.maxEntriesPerNamespace` | int, `512` | `cozystackController.crossTenantLoadBalancer.maxEntriesPerNamespace` | budget per namespace (Security) |
 
-No application reads it, and no tenant can set it. With the switch off, the
+No application reads them, and no tenant can set them. With the switch off, the
 controller does not render policies, but at startup it still deletes every
 policy that carries the two labels. Changing the value restarts the
 controller, so turning the feature off withdraws every grant.
@@ -388,7 +444,9 @@ controller, so turning the feature off withdraws every grant.
 
 - Tenants: the public IP of an opted-in Service becomes reachable from every
   tenant. The backend sees the client pod's IP, not a public one.
-- Admins: one platform value. No new CRD or API.
+- Admins: one switch and two budget values. No new CRD or API.
+- Tenants with a Kubernetes cluster: every worker pool rolls once on the
+  upgrade that brings the label (Getting the labels onto existing objects).
 - Application authors, third-party catalogs included: set
   `networking.cozystack.io/cross-tenant: "true"` on the Services an
   application publishes. Nothing else declares ports.
@@ -397,13 +455,18 @@ controller, so turning the feature off withdraws every grant.
 ## Upgrade and rollback compatibility
 
 - Default behavior unchanged until the switch is turned on. The labels,
-  including those the migration adds to existing tenant cluster Services, grant
-  nothing on their own.
+  including those the Kubernetes chart's hook adds to existing infra Services,
+  grant nothing on their own.
+- The worker label rolls every worker pool once (Getting the labels onto
+  existing objects). The roll happens on the application's upgrade, whatever
+  the switch.
 - Turning the switch on renders one policy per qualifying Service; turning it
   off deletes them at the controller's restart. Removing the label from one
   Service withdraws its grant alone.
-- Removing cozystack-controller altogether leaves the policies in place; they
-  are then deleted by label.
+- Removing cozystack-controller altogether leaves the policies in place, since
+  nothing else deletes them. The removal runbook deletes them by label:
+  `kubectl delete ciliumclusterwidenetworkpolicies --selector
+  networking.cozystack.io/cross-tenant-service`.
 - No Service changes identity, address or datapath, so turning the switch on
   leaves established connections alone. Turning it off cuts the cross-tenant
   ones.
@@ -434,6 +497,39 @@ controller, so turning the feature off withdraws every grant.
   the reconciler skips the Service, with no change here.
 - Each policy selects every endpoint with `enableDefaultDeny` off, so it only
   adds an allow; it never puts a pod into default-deny that had none.
+- **Policy map size is bounded by the platform, not by tenants.** Every policy
+  selects every endpoint, so each tenant pod's policy map gains one entry per
+  backend identity and port of every granted Service. Each worker of a tenant
+  cluster has its own identity (its `kubevirt.io/vm` label differs), and the
+  tenant picks both the number of workers and the number of `LoadBalancer`
+  ports, with no `services.loadbalancers` quota by default. A cluster of 6
+  workers publishing its whole NodePort range (2768 ports) would need 16608
+  entries, more than the 16384 a map holds by default (`bpf-policy-map-max`).
+  Past that, Cilium stops adding entries to the endpoint, or locks it down if
+  `enable-endpoint-lockdown-on-policy-overflow` is set (`pkg/endpoint/bpf.go`
+  at v1.20.2). So the reconciler keeps a budget, in two platform values a
+  tenant cannot set (Switch):
+
+  | Bound | Default |
+  |---|---|
+  | entries per namespace (`maxEntriesPerNamespace`) | 512 |
+  | entries in all (`maxEntries`) | 4096 |
+  | entries a tenant pod has without this proposal, measured on the lab | about 70 |
+  | largest total the budget allows | about 4166 |
+  | policy map size (`bpf-policy-map-max`) | 16384 |
+
+  The reconciler counts, for each Service, the ports of its EndpointSlices
+  times its backends: the endpoints of the slices for a Service with a
+  selector, the pods carrying the backends label for a selectorless one. This
+  is an upper bound of the entries Cilium adds, since two backends can share
+  an identity. Services are admitted oldest first (creation time, then
+  namespace and name), so a newer Service never takes the grant of an older
+  one. A Service that does not fit gets no policy and a Warning Event naming
+  the limit. A tenant that creates sub-tenants gets a share per namespace, so
+  it can take more of the global budget; that only delays other tenants'
+  grants, and the global value still bounds every map. Before raising the
+  defaults, an operator checks the fullest maps with
+  `cilium_bpf_map_pressure`.
 - New RBAC for cozystack-controller: manage
   `ciliumclusterwidenetworkpolicies`, whatever the switch, since it also
   deletes them when the switch is off, and read Services and EndpointSlices.
@@ -447,10 +543,8 @@ controller, so turning the feature off withdraws every grant.
   restart sweeps leftovers.
 - cozystack-controller down → existing grants keep working; a new Service is
   not reachable across tenants until it is back.
-- Many published Services → every endpoint's policy map gains one entry per
-  backend identity and port of each Service, and each worker of a tenant
-  cluster has its own identity. The map holds 16384 entries by default
-  (`bpf-policy-map-max`); `cilium_bpf_map_pressure` shows how full it is.
+- Budget reached → the Service gets no policy and a Warning Event; it stays
+  reachable from the Internet and not from other tenants, as today.
 - cozyplane networking variant → Cilium policies are applied but not enforced
   there, so the policies change nothing, as for every other Cilium policy of
   the platform.
@@ -461,13 +555,16 @@ controller, so turning the feature off withdraws every grant.
   built in the test, naming no application.
   - One policy with the EndpointSlice ports, named ports resolved and
     protocols kept, for a labelled `LoadBalancer` Service with a selector, and
-    for a selectorless one that carries `cluster.x-k8s.io/cluster-name`.
-  - No policy for a labelled `ClusterIP` Service, any other selectorless
-    Service, a VM mode Service, or one with source ranges.
+    for a selectorless one that carries the backends label.
+  - No policy for a labelled `ClusterIP` Service, a selectorless Service
+    without the backends label, a VM mode Service, or one with source ranges.
   - The policy is deleted when its Service goes or stops qualifying, a type
     change to `ClusterIP` included, and leftovers are swept on startup.
   - With the switch off, startup deletes every labelled policy and renders
     none.
+  - Budget: Services past the namespace or global limit get no policy and an
+    Event; an older Service keeps its grant when a newer one is refused; the
+    count uses workers times ports for a selectorless Service.
 - Endpoint attachments: a unit test of the attachment controller that the
   rendered Service carries the label without `method` and not with it.
 - In each application's own e2e, where it lives: published, every published
@@ -480,6 +577,9 @@ controller, so turning the feature off withdraws every grant.
 - In the Kubernetes application's e2e: a cross-tenant connection to a
   `LoadBalancer` Service created inside the tenant cluster, with eTP `Local`
   and `Cluster`, and a refused one to a `NodePort` Service of the same cluster.
+  It also checks that the worker pods carry the backends label next to the
+  Cluster API ones, and that a Service created while the CCM restarts on a
+  cloud-config change ends up labelled after the hook.
 - One platform e2e on a generic Deployment behind a labelled `LoadBalancer`
   Service, and behind an endpoint attachment: the cross-tenant connection
   succeeds, and one to a non-labelled pod of the same tenant is refused.
@@ -490,8 +590,9 @@ controller, so turning the feature off withdraws every grant.
 ## Rollout
 
 1. The reconciler, with the switch off.
-2. The labels, application by application, each with its e2e; for tenant
-   clusters, `infraLabels` and the migration of existing Services.
+2. The labels, application by application, each with its e2e. For tenant
+   clusters: `infraLabels`, the CCM checksum and the labelling hook, and the
+   worker label, in a release whose upgrade notes announce the pool roll.
 3. The switch, per environment. rabbitmq follows once its route is verified.
 
 ## Open questions
