@@ -2,7 +2,7 @@
 
 - **Number:** `0028`
 - **Date:** `2026-12-20`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0029`](./0029-a-template-claim-is-one-per-class-of-a-vm-and-follows-its-entries.md) (the name of a template claim, which is per class of a VM instead of per entry)
 - **Deciders:** `@kvaps, @lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#171`](https://github.com/cozystack/community/pull/171#pullrequestreview-6430925604), [second review](https://github.com/cozystack/community/pull/171#pullrequestreview-6432006702)
