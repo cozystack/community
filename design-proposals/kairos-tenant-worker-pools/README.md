@@ -7,7 +7,7 @@
 
 I propose adding Kairos as an opt-in worker OS for managed tenant Kubernetes. A Kairos worker boots an immutable disk and joins the tenant control plane through the Kairos Cluster API bootstrap provider using kubeadm. Talos remains supported, including every existing classless pool.
 
-A new cluster-scoped `WorkerClass` in `cozystack.io` describes the bootstrap family and an OS/image baseline. It ships with managed Kubernetes in a system package of its own, including its CRD, controller and admission webhooks. Installing a platform without managed Kubernetes does not require these components. Core Cozystack API code does not gain KubernetesNodes-specific defaulting or validation.
+A new cluster-scoped `WorkerClass` in `cozystack.io` describes the bootstrap family and an OS/image baseline. It ships with managed Kubernetes in a system package of its own, including its CRD, controller and admission webhooks. Installing a platform without managed Kubernetes does not require these components. Core Cozystack API code does not gain KubernetesNodes-specific defaulting or validation, except its GPU admission, which refuses a GPU class that a pool's workers cannot serve and reads the pool's WorkerClass to decide it ([0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md)).
 
 The class does not turn every existing tenant choice into a hoster-only setting. A Talos pool can override the baseline with the Talos settings the current path actually supports. An override cannot change the bootstrap family or contradict an image's fixed compatibility contract. OS-specific fields stay explicitly OS-specific; a field that loads a Talos module does not become a Kairos module installer by sharing a name.
 
@@ -17,12 +17,13 @@ Existing pools without a class keep their legacy Talos path and render unchanged
 
 - `kubernetes-nodes-split` remains the pool model: one `KubernetesNodes` HelmRelease per pool and a separate `Kubernetes` control plane.
 - Pool labels and taints follow [community#103](https://github.com/cozystack/community/pull/103), decision 0001 of `kubernetes-nodes-split`; this proposal does not change their ownership, admission rules or propagation paths.
-- [community#99](https://github.com/cozystack/community/pull/99) owns GPUClass, GPU mode and licensing, including the `GPULICENSE` guest contract. The Kairos GPU image work described by [#101](https://github.com/cozystack/community/pull/101) is included here. No GPU mode, license or credential field is added to WorkerClass.
-- A shared golden-image catalog for VMs and workers, a shared VM template, and an OS-neutral join contract remain separate work. Private worker images wait for that catalog rather than adding a second pull-credential convention here.
+- [community#99](https://github.com/cozystack/community/pull/99) owns GPUClass, GPU mode and licensing, including the `GPULICENSE` guest contract. The Kairos GPU image work described by [#101](https://github.com/cozystack/community/pull/101) is included here. No license or credential field is added to WorkerClass; its typed field `gpu.modes` lists the GPU modes the disk of a class serves ([0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md)).
+- A shared golden-image catalog for VMs and workers, a shared VM template, and an OS-neutral join contract remain separate work. Private worker images wait for that catalog, except a GPU worker disk, which a hoster credential pulls ([0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md)).
 - Implementation work includes cozystack/cozystack#4902 (Cluster API), #4911 (Kairos pools), #4927 (labels/taints) and #4949 (scale from zero). Their current code is not the specification of the changes required below.
 
 ## Decisions
 
+- [0003. A Kairos GPU worker boots a hoster disk with the NVIDIA driver, which its class declares and a hoster credential pulls](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md) — settles the Kairos GPU guest path, passthrough and vGPU, and pulls a GPU disk with a hoster credential.
 - [0002. Existing pools move onto a class through a post-upgrade hook of the pool chart](./decisions/0002-existing-pools-move-onto-a-class-through-a-post-upgrade-hook-of-the-pool-chart.md) — replaces the later migration stage with a hook of the pool chart.
 - [0001. Worker pools carry no OS settings; a different OS profile is a different WorkerClass](./decisions/0001-worker-pools-carry-no-os-settings.md) — withdraws the tenant OS overrides of this proposal.
 
@@ -37,7 +38,7 @@ The reason for a second OS is narrow: a hoster can add a driver or kernel module
 ## Goals
 
 - Ship opt-in Kairos pools without changing the render of existing classless Talos pools or requiring a platform-wide migration first.
-- Keep class machinery with managed Kubernetes rather than adding app-specific behavior to core.
+- Keep class machinery with managed Kubernetes rather than adding app-specific behavior to core, except the GPU admission of [0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md).
 - Preserve supported tenant Talos choices and separate bootstrap selection, image compatibility and tenant reachability settings.
 - Make an invalid class, OS-specific override or fixed-image conflict fail deterministically rather than being silently ignored.
 - Keep pool scaling, health checks, labels, taints and VM sizing independent of the bootstrap family where the existing implementations provide that behavior.
@@ -99,9 +100,9 @@ The initial platform default is `talos`, chosen by a platform value delivered to
 | UPDATE of a classified pool, field omitted or empty | MWC restores the stored class, including on a full replace. Empty is not an implicit rollback to the legacy path. |
 | UPDATE selecting another class | Validated against the target class, OS-specific overrides and existing bootstrap family. |
 
-MWC and VWC are resources shipped by the worker package and match `kubernetesnodes.apps.cozystack.io`. The VWC GETs a selected custom class for existence, deletion state and compatibility checks; its RBAC grants the access needed for that check. VAP may enforce conditions involving object, oldObject or fixed parameters, but this design does not promise arbitrary class lookup from CEL. Core exposes its generic admission chain; it does not embed worker-specific checks.
+MWC and VWC are resources shipped by the worker package and match `kubernetesnodes.apps.cozystack.io`. The VWC GETs a selected custom class for existence, deletion state and compatibility checks; its RBAC grants the access needed for that check. VAP may enforce conditions involving object, oldObject or fixed parameters, but this design does not promise arbitrary class lookup from CEL. Core exposes its generic admission chain; it does not embed worker-specific checks beyond the GPU admission of [0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md).
 
-The chart independently validates the resolved configuration. Admission does not protect direct HelmRelease writes. A direct producer that wants class semantics writes an explicit class and is responsible for its create-time selection; omission retains legacy behavior. This is not permission to add class lookups or default injection to core.
+The chart independently validates the resolved configuration. Admission does not protect direct HelmRelease writes. A direct producer that wants class semantics writes an explicit class and is responsible for its create-time selection; omission retains legacy behavior. This is not permission to add class lookups or default injection to core beyond the GPU admission of [0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md).
 
 Legacy rendering without a class lookup is not an admission-availability guarantee. A classless UPDATE that matches an unavailable webhook configured with `failurePolicy: Fail` can be refused before the handler decides that no class GET is needed. Already-rendered workers and classless chart reconciliation do not require that handler, but an application API write may. The package must document which CREATE/UPDATE requests match each webhook, which are excluded, and the observed failure result for each path. It must not promise an outage exemption for legacy updates unless that exemption is configured and tested. The final admission evidence must distinguish transport failure from a healthy handler rejecting a request.
 
@@ -204,7 +205,7 @@ A bootstrap template is named from its chart inputs. Runtime addresses are exclu
 
 Cozystack builds a platform Kairos OS image and disk per supported Kubernetes minor. The OS image is published next to the disk so a hoster can build `FROM` it by digest. The platform carries static kubelet and kubeadm at the exact patch in the chart version map, plus containerd, runc, CNI binaries, Kairos init and the immutable Hadron base. AuroraBoot produces the EFI disk; the disk and base image references each have `.tag` files enumerated by the release image tooling.
 
-A fixed custom class names a public disk by digest and its exact Kubernetes version. It cannot receive a private registry Secret from a tenant field. A disk requiring private credentials waits for the shared catalog used by VMs and workers.
+A fixed custom class names a public disk by digest and its exact Kubernetes version. It cannot receive a private registry Secret from a tenant field. A disk requiring private credentials waits for the shared catalog used by VMs and workers, except a GPU worker disk ([0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md)).
 
 At the last recorded validation of #4911, two builds with unchanged image inputs produced different platform disk digests. Because the disk reference is part of the KubeVirt template hash, such a rebuild rolls pools on platform Kairos images. The first experimental release must document that cost. Leaving experimental requires an actual unchanged-input release to preserve the disk digests and the corresponding pool templates; merely pinning the rebuilt result does not prove this.
 
@@ -222,13 +223,13 @@ Labels and taints follow the accepted decision in #103 exactly. `node-restrictio
 
 ### 8. Kairos GPU guests
 
-A pool's `gpus` attaches devices on KubeVirt; it does not install a driver. WorkerClass carries no GPU settings. GPUClass owns GPU mode and licensing. The known exception to image-based capability is the gpudevice refusal of a vGPU class on a Talos worker by bootstrap family; this must resolve the actual pool family, including legacy Talos, not merely test a class name. It is a declared exception, not a proof that any other image supports vGPU.
+A pool's `gpus` attaches devices on KubeVirt; it does not install a driver. A class lists the GPU modes its disk serves in the WorkerClass field `gpu.modes`, and GPUClass owns GPU mode and licensing ([0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md)). The known exception to image-based capability is the gpudevice refusal of a vGPU class on a Talos worker by bootstrap family; this must resolve the actual pool family, including legacy Talos, not merely test a class name. It is a declared exception, not a proof that any other image supports vGPU.
 
 The hoster builds a GPU image from the platform Kairos OS image. Prior testing of a Hadron guest with the NVIDIA 595 vGPU guest driver, a compute profile, `FeatureType=4` and NVIDIA AI Enterprise licensing ran CUDA. That test required a glibc userspace prefix, `/var/lib/nvidia` from tmpfiles, and creation of `/dev/nvidia-uvm` with `nvidia-modprobe -u -c 0` before `nvidia-persistenced`. It does not prove the passthrough data-center driver or the tenant gpu-operator integration works.
 
 The hoster-only recipe supplies driver binaries through a build context, installs compatible modules/userspace and nvidia-container-toolkit, and configures the NVIDIA containerd/CDI runtime. It keeps nvidia-ctk in `/usr/bin` and links it to `/usr/local/bin` at boot because Kairos mounts its persistent partition over `/usr/local`. It creates device `/dev/char` symlinks because the tenant addon disables their container-side creation. A vGPU image additionally implements gpudevice's `GPULICENSE` CD-ROM guest contract for nvidia-gridd. Driver binaries are not built or published by platform CI.
 
-The build test checks module/kernel agreement, glibc library resolution, runtime configuration, unit ordering and boot-time links. Hardware tests must show the pool joins, the device works and a CUDA pod runs through the tenant addon. vGPU adds a `Licensed` check and waits for the shared private-image catalog. Whether the gpu-operator validator and CDI tool find the glibc prefix remains a hardware-test question. CUDA Unified Memory's vGPU limitation is not removed by this integration.
+The build test checks module/kernel agreement, glibc library resolution, runtime configuration, unit ordering and boot-time links. Hardware tests must show the pool joins, the device works and a CUDA pod runs through the tenant addon. vGPU adds a `Licensed` check. The proof of concept of [0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md) ran the gpu-operator validator and a CUDA pod with the glibc prefix in both modes. CUDA Unified Memory's vGPU limitation is not removed by this integration.
 
 ### 9. Dependencies and cost
 
@@ -275,7 +276,7 @@ The generated-class scheme, namespace-UID isolation, field cleanup and any versi
 - Webhook class GET permission belongs to the package's service account. A pool still renders with deterministic chart checks if a direct HelmRelease writer bypasses application admission; a raw write is not evidence that admission runs on that path.
 - Talos mirrors, CDI factory CA and installer source remain separate trust/reachability consumers. A tenant-supplied CA for its disk import does not modify cluster-wide trust or another tenant's imports.
 - A Kairos worker gets no Talos machine CA/token. A tenant SSH key authorizes a sudo-capable guest user intentionally; empty keys mean no SSH login through this mechanism, not a claim about every possible out-of-band console.
-- A public OCI reference must not deliver a driver that may not be redistributed. Private/licensed disks wait for the shared catalog.
+- A public OCI reference must not deliver a driver that may not be redistributed. Private/licensed disks wait for the shared catalog, except a GPU worker disk, which the host nodes pull with the hoster's registry credentials in their container runtime, so no tenant namespace holds them ([0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md)).
 
 ## Failure and edge cases
 
@@ -318,10 +319,10 @@ The later migration stage adds its own upgrade/no-rollout/rollback and skipped-r
 ## Rollout
 
 1. Land the required Cluster API/provider prerequisites and preserve the accepted labels/taints contract.
-2. Ship the WorkerClass managed-Kubernetes system package with CRD/controller/MWC/VWC, platform default initially `talos`, generation-safe CRD keep, explicit package dependencies and a verified admission path. Core carries no worker-specific hooks. Do not merge an unverified class-defaulting release on the strength of a CEL lookup assumption.
+2. Ship the WorkerClass managed-Kubernetes system package with CRD/controller/MWC/VWC, platform default initially `talos`, generation-safe CRD keep, explicit package dependencies and a verified admission path. Core carries no worker-specific hooks beyond the GPU admission of [0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md). Do not merge an unverified class-defaulting release on the strength of a CEL lookup assumption.
 3. Ship opt-in classified Kairos pools and classified Talos baselines/overrides, while retaining legacy no-class pools and the unchanged ComputePlane boundary. Remove schema/chart defaults that erase the legacy/class distinction, and do not enable a compulsory platform migration in non-ISP variants as a side effect. This is the initial experimental Kairos release; it does not wait for OQ16's later-migration design.
 4. Deliver the mandatory existing-Talos migration as a separate stage, with the no-rollout proof, supported tenant configuration, per-substrate coverage and rollback described above. Settle OQ12–16 where they apply to that stage before it ships; these are not Kairos release dependencies.
-5. Deliver the hoster GPU-image recipe/test stage/documentation after the relevant gpudevice integration. Kairos vGPU additionally waits for the shared private-image catalog and the license guest contract.
+5. Deliver the hoster GPU-image recipe/test stage/documentation after the relevant gpudevice integration. Kairos vGPU additionally needs the license guest contract of gpudevice section 6 ([0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md)).
 6. Remove experimental only after no downstream provider code patch remains, an unchanged-input release preserves platform disk digests/templates, and remediation, autoscaling and upgrade tests pass across two Cozystack releases. A successful retry without a recovery diagnosis is not a fix.
 
 ## Open questions
@@ -336,9 +337,9 @@ The numbers below preserve the previous proposal's question identifiers; resolve
 6. Hadron cadence and responsibility for kernel/base CVEs.
 7. Re-addressed tenant apiserver Service: what triggers bootstrap-template refresh on both families without a pool Helm upgrade?
 8. Future join contract/custom bootstrap: publish per-cluster join inputs, including a reusable credential rotatable per tenant cluster, and provide a tenant-writable place for tenant cloud-init without making hoster-only classes tenant-writable. No credential protocol or template API is implemented here.
-9. Passthrough data-center driver on Hadron: which fixes beyond the glibc prefix are required? Real hardware validation remains outstanding.
+9. Passthrough data-center driver on Hadron: which fixes beyond the glibc prefix are required? The proof of concept of [0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md) ran it on one GPU model; validation on other models remains outstanding.
 10. Unlicensed GPU state: report or taint a node whose license client fails?
-11. gpu-operator validator/CDI access to the glibc prefix: hardware evidence and image adjustments if required.
+11. gpu-operator validator/CDI access to the glibc prefix: answered by the proof of concept of [0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md).
 12. Later migration: lifecycle of generated classes after their source tenant/namespace disappears, if that mechanism is chosen. It is not required by the initial no-migration release.
 13. ComputePlane class selection: an explicit module-contract extension, if desired, must define its allowed tenant/hoster choices, version policy and producer handling. Initial release preserves its existing legacy Talos contract rather than hardcoding a WorkerClass.
 14. Later migration rollback/re-upgrade: define restoration of pool fields, classification metadata and any version stamps before shipping that migration. The first Kairos release has no compulsory migration to replay.
@@ -357,4 +358,4 @@ The numbers below preserve the previous proposal's question identifiers; resolve
 
 **One generic field per OS operation.** Sharing the name does not prove equivalence: a Talos module loader, CDI HTTPS CA and Kairos containerd configuration have different consumers. This proposal retains typed OS-specific inputs instead of claiming an unimplemented cross-OS meaning.
 
-**A second worker-only private catalog.** It would duplicate VM golden import, credentials and clone authorization. Private disks remain deferred to a shared catalog.
+**A second worker-only private catalog.** It would duplicate VM golden import, credentials and clone authorization. Private disks remain deferred to a shared catalog, except a GPU worker disk ([0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md)).
