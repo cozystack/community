@@ -17,7 +17,7 @@ TODO: two paragraphs for a reader who stops here.
 ## Scope and related proposals
 
 - [Tenants as claims and allocations](../tenant-claims/README.md) is phase 1 and has to land first.
-- [Fold `extra` into `apps`](https://github.com/cozystack/community/pull/39) goes the opposite way for modules, see phase 1.
+- [Fold `extra` into `apps`](https://github.com/cozystack/community/pull/39) is a related proposal with a different approach to tenant modules.
 - [Tenant quotas as reservation limits](../tenant-quota-reservation/README.md) builds quota pools from the tenant hierarchy. Section (d) changes where that hierarchy comes from.
 - Open pull requests in cozystack/cozystack touch files listed in section (d): #5402, #5729, #5731, #5582, #5525, #5595, #5629. Not analysed yet. TODO: go through each one and note the overlap.
 
@@ -66,7 +66,7 @@ For Monitoring this is built as a prototype, branch [`feat/tenant-allocation-pha
 
 Verified on a test cluster: the Go derivation produced the same values the template had rendered on the cluster for two tenants, a new tenant got `monitoring-system` with the requested sizes on its first revision, and disabling the module removed the VictoriaMetrics and VictoriaLogs volumes and the TLS secrets.
 
-TODO: plan for the other modules (seaweedfs with its `lookup` calls is the heaviest), the order, and what to do about the schema defaults vs `values.yaml` check.
+TODO: plan for the other modules (seaweedfs with its `lookup` calls is the heaviest) and the order.
 
 ### (b) What is left of the tenant chart logic
 
@@ -121,12 +121,6 @@ What we get: the namespace name length no longer depends on depth, and the hiera
 
 The hard parts are listed in [Open questions](#open-questions).
 
-### (e) Aggregated Tenant and TenantModule status
-
-Only if phase 1 does not settle it. Today the projection copies Helm messages as they are ("Helm upgrade succeeded for release ... tenant-dev-team-2.v7"), and `TenantModule` mirrors only the extra chart HelmRelease, not its system child. The idea is to aggregate status in `TenantClaim.status` and `TenantAllocation.status` and serve that through the projections.
-
-TODO: shape of the conditions.
-
 ## User-facing changes
 
 TODO. Starting points: `*.rootEnabled` disappears from Platform, new tenants get `tenant-<hash>` names, tenants can be moved.
@@ -158,7 +152,6 @@ TODO. Tentative order: (a) one module at a time, then (d) steps 1 and 2, then (c
 3. **Modules inherited from the old ancestor.** For example, monitoring was provided by the old parent. After the move the label switches to the new provider. What happens to the data collected by the old one.
 4. **Tenants with legacy names.** A name like `tenant-acme-dev` encodes the old hierarchy. Can such a tenant move at all, or does it stay where it is.
 5. **Install order for root** (section (c)).
-6. **Aggregated status** (section (e)), if phase 1 does not settle it.
 
 ## Alternatives considered
 
