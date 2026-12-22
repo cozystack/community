@@ -8,7 +8,7 @@
 
 ## Overview
 
-A tenant gets its own volume encryption key the first time it uses a tenant-key StorageClass, with nothing to type. The owner of the `Tenant` locks or destroys the key with one field in the `Tenant` values, and destroy has a grace period. Core only renders that field into a ConfigMap in the tenant namespace; a small key controller in the linstor package writes the key, locks it by moving the Secret away, and reports status in a `VolumeKey` object the tenant can read. A tenant that wants control on its own side brings its own key Secret, typically from its own KMS.
+A tenant gets its own volume encryption key the first time it uses a tenant-key StorageClass, with nothing to type. The owner of the `Tenant` locks or destroys the key with one field in the `Tenant` values, and destroy has a grace period. Core renders that field into a ConfigMap in the tenant namespace and labels key Secrets so Velero skips them; a small key controller in the linstor package writes the key, locks it by moving the Secret away, and reports status in a `VolumeKey` object the tenant can read. A tenant that wants control on its own side brings its own key Secret, typically from its own KMS.
 
 ## Scope and related proposals
 
@@ -38,7 +38,7 @@ None yet. Decision records go to `./decisions/` as implementation proceeds.
 - Lock, unlock and destroy through one field in `Tenant` values, with a grace period on destroy.
 - Key state visible to the tenant and to integrators as conditions with stable reasons.
 - Nobody but the key controller can delete or replace a platform key.
-- Core changes only by one rendered ConfigMap; no new API in cozystack-api, no change in the driver, no cryptography in Cozystack beyond generating random bytes.
+- Core changes only by one rendered ConfigMap and one rule in lineage-controller-webhook; no new API in cozystack-api, no change in the driver, no cryptography in Cozystack beyond generating random bytes.
 
 ### Non-goals
 
@@ -254,6 +254,8 @@ The `volume-encryption` ConfigMap is the one link between core and the linstor p
 
 `mode: external` means someone other than the key controller writes `default.encryption-key`, and the controller never touches it: it creates nothing, moves nothing, deletes nothing. It only checks whether the Secret exists, reading its metadata, not its data, and reports `KeyMissing` until it does.
 
+Whoever writes the Secret, lineage-controller-webhook adds `velero.io/exclude-from-backup: "true"` to both key Secret names on every create and update, so a namespace backup never carries an external key either. The driver cannot check the label, since kubelet hands it only the Secret's data. This is storage-specific code in a generic core webhook, a known link the backend proposal lists next to the DataVolume webhook; on a cluster without Cozystack the label stays the writer's duty.
+
 Today, before #82, only the operator, or a provider's own layer, can put that Secret in place. Either backend source works. A KMS-source Secret written by the operator already gives the tenant a key that lives in its own OpenBao or Vault: the tenant locks by revoking the token, destroys by destroying the transit key, and sees every unwrap in its audit log. Whoever wrote the Secret renews the token.
 
 After #82, a tenant will deliver the Secret from its own store. An example with a raw key, not part of this API:
@@ -275,7 +277,7 @@ spec:
     template:
       metadata:
         labels:
-          velero.io/exclude-from-backup: "true"
+          velero.io/exclude-from-backup: "true"   # lineage-controller-webhook sets it anyway
   data:
     - {secretKey: kek-id, remoteRef: {key: volume-encryption, property: kek-id}}
     - {secretKey: kek, remoteRef: {key: volume-encryption, property: kek}}
@@ -314,6 +316,7 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 | Component | Change |
 |---|---|
 | tenant chart | the `encryption` values and the `volume-encryption` ConfigMap |
+| lineage-controller-webhook | the Velero label on both key Secret names, whoever writes them (a known link, see the backend proposal) |
 | linstor package | the key controller, the `VolumeKey` CRD, the tenant-view ClusterRole, the admission policies, the grace period setting |
 | blockstor-csi, cozystack-api, cozystack-controller | no change |
 
@@ -360,7 +363,7 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 - Unit, key controller: Secret creation on the first PVC and only once; lock, unlock and destroy as moves, including a crash between the two steps; the grace period from the setting, cancel, and the wait for open volumes; every row of the key generation table; mode changes blocked in both directions; `StateNotSupported` in the external mode; nothing done without the ConfigMap; every condition reason.
 - Admission policies: the controller cannot touch another Secret, or a key Secret outside the platform mode; nobody else can create, update or delete a platform key; a managed Secret stays protected after the mode is flipped; namespace deletion still works under both namespace controller identities; an absent ConfigMap blocks nobody's Secret writes, in tenant namespaces or in `kube-system`.
 - helm-unittest: the tenant chart renders the ConfigMap for every tenant, `tenant-root` included, and it matches the contract fixtures; the linstor package ships the controller, the CRD, the policies and the aggregated ClusterRole.
-- E2E: a tenant gets a key on its first tenant-key PVC and reads its `VolumeKey`; lock blocks a new pod and unlock lets it start; destroy cancelled within the grace period; destroy makes a restore unreadable; `Active` after destroy gives no key until the generation is raised; a deleted `VolumeKey` does not lead to a new key; `kubectl delete` of the key Secret is denied; tenant deletion removes the key; the same in `tenant-root`; an operator-written KMS-source Secret opens volumes, and a revoked token shows as `KmsAccessDenied`.
+- E2E: a tenant gets a key on its first tenant-key PVC and reads its `VolumeKey`; lock blocks a new pod and unlock lets it start; destroy cancelled within the grace period; destroy makes a restore unreadable; `Active` after destroy gives no key until the generation is raised; a deleted `VolumeKey` does not lead to a new key; `kubectl delete` of the key Secret is denied; tenant deletion removes the key; the same in `tenant-root`; an operator-written KMS-source Secret without the Velero label gets it and opens volumes, and a revoked token shows as `KmsAccessDenied`.
 
 ## Rollout
 
