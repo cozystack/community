@@ -25,7 +25,7 @@ Lock is the key Secret being absent. The driver has no lock flag, no `get` on na
 ## Consequences
 
 - The key controller can read the key, since moving a Secret means copying it. It generates the key anyway, so no new reader appears.
-- A locked volume shows "secret not found" on the pod instead of a driver reason; the reason lives in the companion proposal's `VolumeKey`.
+- A locked volume shows "secret not found" on the pod instead of a driver reason; the reason lives in the companion proposal's `VolumeEncryptionKey`.
 - `tenant-root` is handled like any other tenant, through a ConfigMap the tenant chart renders in every tenant namespace.
 - The driver is simpler and closer to upstream: one less flag, one less RBAC rule, two fewer reasons.
 
