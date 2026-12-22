@@ -19,7 +19,8 @@ Hybrid clusters — workers that live outside the Cozystack management cluster (
 
 ## Decisions
 
-- [0001. Pool labels and taints are `kubernetes-nodes` chart fields for every worker OS, not a Talos `userMachineConfig` layer](./decisions/0001-pool-labels-and-taints-are-chart-fields-for-every-os.md) — why the `userMachineConfig` user layer below was not built.
+- [0002. The chart owns the `gpu` label on every pool, and a Kairos pool takes no zone or region label](./decisions/0002-the-chart-owns-the-gpu-label-and-a-kairos-pool-takes-no-zone-or-region.md) — where the implementation departed from 0001, and why.
+- [0001. Pool labels and taints are `kubernetes-nodes` chart fields for every worker OS, not a Talos `userMachineConfig` layer](./decisions/0001-pool-labels-and-taints-are-chart-fields-for-every-os.md) — why the `userMachineConfig` user layer below was not built, partly superseded by [0002](./decisions/0002-the-chart-owns-the-gpu-label-and-a-kairos-pool-takes-no-zone-or-region.md).
 
 ## Context
 
