@@ -6,7 +6,7 @@
 - **Deciders:** `@myasnikovdaniil, @IvanHunters`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/cozystack#5107`](https://github.com/cozystack/cozystack/pull/5107#pullrequestreview-5825099335)
-- **Implemented in:** not yet ([`cozystack/cozystack#5107`](https://github.com/cozystack/cozystack/pull/5107), open)
+- **Implemented in:** [`cozystack/cozystack#5107`](https://github.com/cozystack/cozystack/pull/5107)
 
 ## Context
 
