@@ -188,15 +188,18 @@ No ConfigMap in a namespace means the controller creates and changes nothing the
 
 ### Admission policy
 
-The linstor package ships ValidatingAdmissionPolicies that take the `volume-encryption` ConfigMap as a parameter. A binding's `paramRef` names the ConfigMap and leaves its namespace unset, so Kubernetes looks it up in the namespace of the request, and `parameterNotFoundAction` says what an absent ConfigMap means. Since that action is per binding, the rules that need different answers are separate policies:
+The linstor package ships ValidatingAdmissionPolicies. Three of them take the `volume-encryption` ConfigMap as a parameter: a binding's `paramRef` names the ConfigMap and leaves its namespace unset, so Kubernetes looks it up in the namespace of the request. An absent ConfigMap has to mean `Allow`. The API server resolves the parameter before it evaluates `matchConditions`, so `Deny` would refuse every Secret write by anyone in every namespace without the ConfigMap, `kube-system` included.
 
 | Policy | Applies to | Rule | Without the ConfigMap |
 |---|---|---|---|
-| Controller scope | the key controller's ServiceAccount, on any Secret | only the two key names, only where the ConfigMap says `platform` | denied |
+| Controller names | the key controller's ServiceAccount, on any Secret | only the two key names, only in tenant namespaces | applies, no parameter |
+| Controller scope | the key controller's ServiceAccount, on any Secret | only where the ConfigMap says `platform` | allowed |
 | Platform key guard | anyone else, on the two key names | create, update and delete denied where the ConfigMap says `platform` | allowed |
-| Managed Secret guard | any Secret labelled `app.kubernetes.io/managed-by: cozystack-key-controller` | only the key controller may create or delete it; nobody updates it | not used, no parameter |
+| Managed Secret guard | any Secret labelled `app.kubernetes.io/managed-by: cozystack-key-controller` | only the key controller may create or delete it; nobody updates it | applies, no parameter |
 
-The namespace controller, deleting a namespace, is exempt from the second and third. The third rule reads the label from the existing object, so it still holds after the ConfigMap's mode was flipped to `external` while a platform key exists: ESO cannot adopt or overwrite the key, and a `kubectl delete secret` cannot shred a tenant past its grace period.
+The namespace controller, deleting a namespace, is exempt from the last two, both as `system:serviceaccount:kube-system:namespace-controller` and as `system:kube-controller-manager`, which it runs as without `--use-service-account-credentials`. The managed Secret guard reads the label from the existing object, so it still holds after the ConfigMap's mode was flipped to `external` while a platform key exists: ESO cannot adopt or overwrite the key, and a `kubectl delete secret` cannot shred a tenant past its grace period.
+
+One gap remains. In a tenant namespace without the ConfigMap, the policies would let the key controller write the two key names; only its own code keeps it from doing so.
 
 ### Status: `VolumeKey`
 
@@ -238,7 +241,7 @@ The reasons are stable, so integrators build on them:
 | `NewKeyBlocked` | False | no key, and volumes or snapshots still record an old `kek-id`; a new key needs a higher `keyGeneration` |
 | `ModeChangeBlocked` | False | the mode differs from the mode the existing key was created under |
 | `StateNotSupported` | False | `Locked` or `Destroyed` in the external mode |
-| `KeyMissing` | False | no tenant-key volume yet in the platform mode |
+| `KeyMissing` | False | no tenant-key volume yet in the platform mode, or nobody has written the Secret yet in the external mode |
 | `KmsAccessDenied` | False | the external mode with a KMS source, and the node plugin reports the token revoked or the key disabled, so the provider sees that a revocation took effect |
 
 The backend records an Event on the PVC on every open and close, with the node and the `kek-id`. Events expire after the API server's event TTL, one hour by default, so a durable trail needs an event exporter.
@@ -249,7 +252,7 @@ The `volume-encryption` ConfigMap is the one link between core and the linstor p
 
 ### External mode
 
-`mode: external` means someone other than the key controller writes `default.encryption-key`, and the controller never touches it: it creates nothing, moves nothing, deletes nothing.
+`mode: external` means someone other than the key controller writes `default.encryption-key`, and the controller never touches it: it creates nothing, moves nothing, deletes nothing. It only checks whether the Secret exists, reading its metadata, not its data, and reports `KeyMissing` until it does.
 
 Today, before #82, only the operator, or a provider's own layer, can put that Secret in place. Either backend source works. A KMS-source Secret written by the operator already gives the tenant a key that lives in its own OpenBao or Vault: the tenant locks by revoking the token, destroys by destroying the transit key, and sees every unwrap in its audit log. Whoever wrote the Secret renews the token.
 
@@ -325,7 +328,7 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 
 - Platform mode: the platform generates and stores the key. Platform administrators, anyone with etcd access and anyone with an etcd backup can read it while it exists. Destroy is final once the etcd backup retention period has passed, and the operator guide requires that period to be documented.
 - The key controller can read the key: it moves the Secret by copying it. It generates the key anyway, so it is the one reader the design cannot avoid.
-- The key controller can create and delete only the two key Secrets, only in namespaces whose ConfigMap says `platform`. Nobody else can create, update or delete them there, and nobody can update or delete a Secret the controller created, namespace deletion aside.
+- The key controller can create and delete only the two key Secrets, only in tenant namespaces, and not where the ConfigMap says `external`. Where there is no ConfigMap, only its code keeps it out. Nobody else can create, update or delete them there, and nobody can update or delete a Secret the controller created, namespace deletion aside.
 - Tenants cannot write the `volume-encryption` ConfigMap, so they cannot change their own mode or state; it comes from the `Tenant` owner through the chart.
 - External mode with a raw key: the same exposure in etcd, and nothing in Cozystack reads it.
 - External mode with a KMS source: the platform can unwrap while the tenant grants access. Revocation stops it from fetching the key again but does not help against a KEK already taken; the backend proposal lists this and how to narrow the token.
@@ -349,13 +352,13 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 | Mode changed while a key exists | nothing changes; `ModeChangeBlocked` |
 | `Locked` or `Destroyed` in the external mode | nothing changes; `StateNotSupported` |
 | `mode: external` with no Secret | nothing is created; pods wait with a kubelet event |
-| No `volume-encryption` ConfigMap | the controller does nothing in that namespace; the admission guard does not apply there |
+| No `volume-encryption` ConfigMap | the controller does nothing in that namespace; the platform key guard does not apply there |
 | External KMS token revoked | stage fails with `KmsAccessDenied`; `VolumeKey` shows it |
 
 ## Testing
 
 - Unit, key controller: Secret creation on the first PVC and only once; lock, unlock and destroy as moves, including a crash between the two steps; the grace period from the setting, cancel, and the wait for open volumes; every row of the key generation table; mode changes blocked in both directions; `StateNotSupported` in the external mode; nothing done without the ConfigMap; every condition reason.
-- Admission policies: the controller cannot touch another Secret, or a key Secret outside the platform mode; nobody else can create, update or delete a platform key; a managed Secret stays protected after the mode is flipped; namespace deletion still works; an absent ConfigMap denies the controller and allows everyone else.
+- Admission policies: the controller cannot touch another Secret, or a key Secret outside the platform mode; nobody else can create, update or delete a platform key; a managed Secret stays protected after the mode is flipped; namespace deletion still works under both namespace controller identities; an absent ConfigMap blocks nobody's Secret writes, in tenant namespaces or in `kube-system`.
 - helm-unittest: the tenant chart renders the ConfigMap for every tenant, `tenant-root` included, and it matches the contract fixtures; the linstor package ships the controller, the CRD, the policies and the aggregated ClusterRole.
 - E2E: a tenant gets a key on its first tenant-key PVC and reads its `VolumeKey`; lock blocks a new pod and unlock lets it start; destroy cancelled within the grace period; destroy makes a restore unreadable; `Active` after destroy gives no key until the generation is raised; a deleted `VolumeKey` does not lead to a new key; `kubectl delete` of the key Secret is denied; tenant deletion removes the key; the same in `tenant-root`; an operator-written KMS-source Secret opens volumes, and a revoked token shows as `KmsAccessDenied`.
 
@@ -381,7 +384,7 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 | Key controller inside blockstor-csi | the fork would carry Cozystack-specific code and drift from upstream linstor-csi |
 | A new key on the first PVC after destroy | old volumes and backups fail with `KeyMismatch`, and it looks like the old key came back |
 | The "no new key" guard kept in `VolumeKey` | a deleted or restored `VolumeKey` would let the next PVC mint a key; the volume records cannot be lost that way |
-| One admission policy for the controller and everyone else | `parameterNotFoundAction` is per binding, and the controller must be denied where everyone else is allowed |
+| Denying the key controller where the ConfigMap is absent (`parameterNotFoundAction: Deny`) | the API server resolves the parameter before `matchConditions`, so it would refuse every Secret write by anyone in every namespace without the ConfigMap |
 | A passphrase the tenant sets, stored by the platform | the platform stores what the tenant typed, so the tenant gains nothing it can rely on |
 | A per-tenant KMS as the only mode | every tenant would need a KMS; the platform mode covers tenants that only need separation and crypto-shred |
 | Introducing `encryption.keyRef` now | its shape would be fixed before #82 decides how references look |
