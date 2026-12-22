@@ -12,7 +12,7 @@ The tenant is split into two internal objects, the same way PVC and PV work. **T
 
 This closes two old problems. First, a tenant module is enabled by a flag on the Tenant but configured through a separate application that appears only after the flag is on: enable, wait, then configure, with two writers on one HelmRelease. After this change a module is enabled and configured in one write: `spec.monitoring: true` plus `spec.modules.monitoring`. Second, the hierarchy is encoded in the namespace name, so a tenant name cannot contain a dash and nesting eats the 63 character limit. After this change the namespace is allocated by the controller with a random suffix in a format compatible with how names are parsed today, and the request name can be anything.
 
-The primary kind becomes `tenants.core.cozystack.io`, also a projection onto TenantClaim. `tenants.apps.cozystack.io` stays for compatibility. Tenant ValidatingAdmissionPolicies move from `cozystack-basics` into the cozystack-controller package.
+Tenant ValidatingAdmissionPolicies move from `cozystack-basics` into the cozystack-controller package.
 
 This proposal covers phase 1: the claim/allocation model, with the controller owning the namespace, `cozystack-values`, module releases and deletion, while the `packages/extra/*` charts stay exactly as they are in main. Moving the extra chart and tenant chart logic into Go, tenant-root as a regular tenant, and taking the hierarchy out of namespace names are a separate follow-up ([Scope](#scope-and-related-proposals)).
 
@@ -26,6 +26,7 @@ The prototype is on the [`feat/tenant-allocation`](https://github.com/cozystack/
 - [Tenant module overrides](https://github.com/cozystack/community/pull/4) (closed) tried to turn the module boolean into an object and hit a schema incompatibility. Here the flag stays a boolean and the settings sit next to it.
 - [Tenant quotas as reservation limits](../tenant-quota-reservation/README.md) (accepted, #48): the quota gate in cozystack-api stays on Tenant writes. Consumers that derived the namespace from the HelmRelease name move to a label and to `TenantAllocation.spec.claimRef` ([Design §8](#8-consumers-of-the-namespace-name)).
 - **Follow-up: [Tenant controller, phase 2](https://github.com/cozystack/community/pull/182)** (`design-proposals/tenant-controller/`, draft) builds on this model. It covers moving the extra chart logic (values derivation, `lookup`, cleanup hooks) into Go, up to dropping the extra charts, which is already prototyped for Monitoring; what is left of the tenant chart logic; `tenant-root` as a regular tenant without `*.rootEnabled` in Platform; moving the hierarchy out of namespace names into `status.context.ancestors`, flat `tenant-<hash>` names, and moving a tenant to another parent.
+- **Deferred to the follow-up:** a new primary kind `tenants.core.cozystack.io`. Here Tenant stays in `apps.cozystack.io` only.
 - **Deferred:** re-pointing the `TenantModule` projection; merging `tenantlogrouting` into the new controller.
 
 ## Decisions
@@ -266,28 +267,7 @@ The namespace delete policy changes in substance. Today it lets through only the
 
 *Planned, prototype in progress.*
 
-### 12. Primary kind: `tenants.core.cozystack.io`
-
-The tenant stops being "an application like any other": it is backed by a TenantClaim instead of a HelmRelease, and has its own REST and its own logic. So the primary kind becomes `tenants.core.cozystack.io`, next to the existing `tenantnamespaces`, `tenantmodules` and `tenantsecrets` in `core.cozystack.io`. It is also a projection onto TenantClaim, with the same schema the apps Tenant has today.
-
-```yaml
-# Before
-apiVersion: apps.cozystack.io/v1alpha1
-kind: Tenant
----
-# After: primary kind
-apiVersion: core.cozystack.io/v1alpha1
-kind: Tenant
-metadata: {name: dev-team-2, namespace: tenant-acme}
-spec:
-  monitoring: true
-  modules: {monitoring: {...}}
-# tenants.apps.cozystack.io keeps working: the same TenantClaim, a second path to it
-```
-
-Both kinds write into the same TenantClaim, so there is no second source: these are two addresses of one object, like different versions of one resource. Docs, examples, e2e and repository files move to `tenants.core.cozystack.io`; `tenants.apps.cozystack.io` stays for compatibility. This is new API surface. A kind in `core.cozystack.io` is close to permanent, so its schema is fixed the same as in apps, with no extensions of its own. When `tenants.apps.cozystack.io` can be removed is a separate decision. *Planned, prototype in progress.*
-
-### 13. Aggregated Tenant and TenantModule status
+### 12. Aggregated Tenant and TenantModule status
 
 Today the projection copies Helm messages as they are ("Helm upgrade succeeded for release ... tenant-dev-team-2.v7"), and `TenantModule` mirrors only the extra chart HelmRelease, not its system child. After this change status is aggregated in `TenantClaim.status` and `TenantAllocation.status` and served through the `Tenant` and `TenantModule` projections. A module is `Ready=True` only when the module release and all its child releases are ready.
 
@@ -297,7 +277,6 @@ Today the projection copies Helm messages as they are ("Helm upgrade succeeded f
 - Tenant names may contain dashes. A new tenant's namespace is `<parent namespace>-<suffix>` and is shown in `Tenant.status.namespace`. Existing tenants keep their namespaces.
 - A direct `kubectl delete namespace` on a tenant namespace is still refused by the policy. The message names the tenant from labels, not from the namespace name.
 - Tenant deletion shows in status which step it is on. Without a running cozystack-controller deletion does not finish.
-- New primary kind `tenants.core.cozystack.io`. `tenants.apps.cozystack.io` works as before and points at the same object. Docs and examples show `core`.
 - New kinds `tenantclaims` and `tenantallocations` in `internal.cozystack.io` are internal and are not granted to tenants.
 - The UID of a Tenant object in the apps API is now the claim UID. For existing tenants it changes during migration; namespace and HelmRelease UIDs stay the same.
 - A tenant admin can no longer write `seaweedfses`. All modules follow one model: settings go through the Tenant, which is written by the parent's admin. This narrows a permission that exists today.
@@ -366,7 +345,7 @@ Planned, prototype in progress, not yet verified on the test cluster:
 - the controller owns the Namespace and `cozystack-values` and adopts `tenant-root`;
 - deletion through the claim finalizer in strict order, with progress in status;
 - migration 72 puts `keep` on all modules, the Namespace and `cozystack-values`;
-- `tenants.core.cozystack.io` and moving the ValidatingAdmissionPolicies into the cozystack-controller package.
+- moving the ValidatingAdmissionPolicies into the cozystack-controller package.
 
 Not verified, needed before acceptance:
 
@@ -380,9 +359,9 @@ Not verified, needed before acceptance:
 
 ## Rollout
 
-1. **Release N:** CRDs, the `tenants.core.cozystack.io` and `tenants.apps.cozystack.io` projections onto TenantClaim, the controller for binding, context, Namespace and `cozystack-values`, HelmReleases for all modules from `spec.modules`, refusal of direct writes to module kinds, module defaults (`applicationDefaults` on first enable, `deduplicationInterval`, the CI check), aggregated status, deletion through the claim finalizer, ValidatingAdmissionPolicies in the cozystack-controller package, migration 72. Extra charts do not change. Docs move to `core`.
+1. **Release N:** CRDs, the `tenants.apps.cozystack.io` projection onto TenantClaim, the controller for binding, context, Namespace and `cozystack-values`, HelmReleases for all modules from `spec.modules`, refusal of direct writes to module kinds, module defaults (`applicationDefaults` on first enable, `deduplicationInterval`, the CI check), aggregated status, deletion through the claim finalizer, ValidatingAdmissionPolicies in the cozystack-controller package, migration 72. Extra charts do not change.
 2. **Release N+1:** the old format fallbacks are removed.
-3. **Then the follow-up:** extra chart logic in Go, root as a regular tenant, the hierarchy out of namespace names.
+3. **Then the follow-up:** extra chart logic in Go, root as a regular tenant, the hierarchy out of namespace names, the primary kind in `core.cozystack.io`.
 
 ## Open questions
 
@@ -406,7 +385,6 @@ None left. The earlier ones (aggregated status, module defaults, the schema vs `
 **Namespace name**
 
 - *Deterministic `tenant-<hash(parent, name)>`.* etcd would guarantee uniqueness, but the name is not compatible with how names are parsed today. Rejected in favour of `generateName` with a compatible suffix: with a separate TenantClaim, etcd already guarantees the request name is unique. Flat names without hierarchy are in the follow-up, after consumers stop parsing the name.
-- *Keep Tenant only in `apps.cozystack.io`.* Less surface, but a kind that is no longer backed by a HelmRelease stays in the "application is a chart" group. Rejected: the primary kind moves to `core`, apps stays for compatibility.
 
 **Where the logic lives**
 
