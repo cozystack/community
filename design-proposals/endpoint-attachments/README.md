@@ -106,7 +106,7 @@ status:
   conditions: [...]          # Resolved, Provisioned
 ```
 
-`spec` is required. `spec.endpoint` is a struct so that a named-endpoint vocabulary can be added beside `serviceName` later.
+`spec` is required. `spec.endpoint` is a struct with exactly one member set: `serviceName`, or `portClaimRef` for one address of a VM in a cozyplane VPC (*One address of a VM* below). A named-endpoint vocabulary can be added beside them later.
 
 The CRD enforces the static rules in CEL:
 
@@ -210,6 +210,41 @@ The refusals on this path follow from what a FloatingIP is:
 
 To publish chosen ports of a VM in a cozyplane VPC, the tenant omits `method` and lists `ports`. The plain LoadBalancer Service reaches VPC pods through cozyplane's load-balancer datapath once the VPC's gateway admits LoadBalancer ingress.
 
+### One address of a VM: `endpoint.portClaimRef`
+
+The Service path learns a VPC VM's address from the launcher pod's `sdn.cozystack.io/vpc-ip` annotation, which carries the first address of the primary interface. Since cozyplane v0.1.7 a VM can have further interfaces and further addresses on an interface, and the Service path cannot say which of them a public address goes to.
+
+cozyplane already names each of those addresses with an object. A `PortClaim` pins the address of one interface for as long as the claim exists, and a claim with a `parentRef` pins one further address on its parent's interface. The attachment references that object instead of describing an interface or an address itself:
+
+```yaml
+spec:
+  applicationRef:
+    kind: VMInstance
+    name: box
+  endpoint:
+    portClaimRef:
+      name: vm-instance-box   # a PortClaim in the attachment's namespace
+  loadBalancer:
+    method: WholeIP
+```
+
+The controller reads the claim's `spec.vpcRef` and the address in its `status` of the family the `IPAddressClaim` holds, and owns a `FloatingIP` on it exactly as on the Service path: the same spec, the same `Provisioned` rule, the same refusals for a `Dual` claim and a VPC of another namespace. No Service and no pod are read. A claim keeps its address without a pod, so an attachment created before the VM starts is bound at once, and a stopped VM keeps its binding with no special case. `portClaimRef` is mutable like `serviceName`; changing it, or switching between the two members, re-points the FloatingIP and keeps the public address.
+
+Admission requires `method: WholeIP` with `portClaimRef`: a FloatingIP binds every port. Chosen ports of a VPC VM stay on the Service path without `method`.
+
+**Authorization.** The claim must carry the three lineage labels of `applicationRef`. The lineage webhook does not label PortClaims, so the VM chart sets the labels on the claims it renders. This is a consistency check and not a security boundary on its own: where tenants may write PortClaims directly, they may also label them. It keeps an attachment's `applicationRef`, and with it the ownership and garbage collection of *Resolve*, pointing at the application whose address is published.
+
+**Other networking variants.** `PortClaim` exists only where cozyplane serves it. Elsewhere an attachment with `portClaimRef` reports `Resolved=False` with `EndpointNotFound` and renders nothing, and `serviceName` keeps working on every variant. The kind is read as unstructured, like `FloatingIP`.
+
+| Refused | Reason |
+| --- | --- |
+| The cluster does not serve `PortClaim`, or the claim does not exist | `EndpointNotFound` |
+| The claim's lineage labels do not match `applicationRef` | `EndpointLineageMismatch` |
+| The claim is on the default network: a FloatingIP binds an address inside a VPC | `PortClaimNotInVPC` |
+| The claim has no address yet, or none of the public address's family | `WaitingForVPCAddress` |
+
+A public address bound to a secondary interface is reachable only when the guest routes replies out of that interface, and cozyplane applies a pod's route-table annotation to its primary interface alone. The attachment binds what the claim names; routing for a secondary interface is cozyplane's and the guest's to provide.
+
 ### Lifecycle and garbage collection
 
 - **Attachment deleted** → its Service or FloatingIP and its minted claim are collected. A referenced claim is untouched and keeps its address.
@@ -249,6 +284,7 @@ To publish chosen ports of a VM in a cozyplane VPC, the tenant omits `method` an
 | | `RenderFailed` | The apiserver refused the Service, or the live Service's `loadBalancerClass` or primary family differs from what the class and claim now require |
 | | `WithdrawalPending` | The previous consumer of the claim is still being removed |
 | | `MethodUnsupportedInVPC`, `DualStackUnsupportedInVPC`, `VPCNotInNamespace`, `WaitingForVPCAddress`, `FloatingIPNotReady` | The cozyplane VPC path |
+| | `PortClaimNotInVPC` | `portClaimRef` names a claim on the default network |
 
 ### What this replaces, and coexistence with `external`
 
@@ -324,6 +360,7 @@ The change is additive: a new CRD, a new reconciler in cozystack-controller, new
 - **Admission:** `crdcel_test.go` compiles the shipped CRD and pins the create and update matrix, including removing and restoring `spec`.
 - **Unit (fake client):** the resolve and deny matrix over both label families; mirroring and port subsetting; minted and referenced claims; the two contract sequences (a labelled but unowned Service is ignored, and a same-name recreated application is not re-acquired; a reserved claim holds across detachment and moves to another application); detach and reattach; the sentinel-port rule; the cozy-proxy declaration gate; both modes; `WholeIP` with several backends; per-pod exclusivity; the substrate absent; family conflict; a `Dual` claim provisioned only once the Service carries both addresses; names up to 253 characters.
 - **Unit, cozyplane path:** `floatingip_test.go` covers the FloatingIP spec and readiness, switching between a Service and a FloatingIP, a kube-ovn-shaped backend, each refusal, live migration, a stopped VM, re-pointing, detach and name bounds.
+- **Unit, PortClaim endpoint:** `portclaim_test.go` covers each refusal, the binding, two attachments on two claims of one VM, the address family, re-pointing, detach when the claim goes, and the claim watch.
 - **Chart:** the platform declaration on every bundle variant, and the FloatingIP RBAC rule.
 - **e2e, `hack/e2e-chainsaw/endpointattachment`:** an attachment naming one application and another's Service is refused; a minted address publishes one Postgres's replicas and goes with its attachment; a reserved claim is attached to one Postgres's primary, detached, keeps its address, and is attached to another Postgres's primary, which the same address then serves; deleting an application collects its attachment and leaves the reserved claim. On a VM: `PortList` publishes one port, `WholeIP` publishes every port, and a second whole-IP attachment is refused with `BackendAlreadyDelegated` while the first keeps serving.
 - **e2e, `hack/e2e-chainsaw/endpointattachment-vpc`:** whole-IP through a FloatingIP, `PortList` and `Dual` refused. The suite is disabled because no e2e lane installs the cozyplane networking variant.
@@ -332,9 +369,10 @@ The change is additive: a new CRD, a new reconciler in cozystack-controller, new
 
 1. address-controller and metallb-iad v0.3.0 (cozystack/address-controller#19, cozystack/metallb-iad#13), with the driver-reported `status.loadBalancerClass` and `Accepted` condition on `IPAddressClass`.
 2. The CRD, the controller with the `loadBalancer` member, the VM datapath modes and the cozyplane path, tenant RBAC, and the user guide (cozystack/cozystack#4324, cozystack/website#825). The FloatingIP generation check needs cozyplane v0.1.5 (cozystack/cozystack#5389).
-3. Before an engine's exposure is documented, check that its operator keeps a static Service selector with pod-label roles; document a selector-rewriting operator with the failover window, or hold it back.
-4. The address-preserving migration from `external` (substrate adoption plus attachment synthesis); the `external` deprecation window starts after it lands.
-5. The Kubernetes API certSAN write-back for a dedicated address, discovery-engine write-back, and per-tenant authorization of class selection, each its own design.
+3. `endpoint.portClaimRef` and the lineage labels on the VM chart's PortClaims (cozystack/cozystack#5818).
+4. Before an engine's exposure is documented, check that its operator keeps a static Service selector with pod-label roles; document a selector-rewriting operator with the failover window, or hold it back.
+5. The address-preserving migration from `external` (substrate adoption plus attachment synthesis); the `external` deprecation window starts after it lands.
+6. The Kubernetes API certSAN write-back for a dedicated address, discovery-engine write-back, and per-tenant authorization of class selection, each its own design.
 
 ## Open questions
 
@@ -353,6 +391,8 @@ The change is additive: a new CRD, a new reconciler in cozystack-controller, new
 **The attachment owning the endpoint Service.** A scale-down that removes an endpoint Service would destroy the attachment and release a minted address. Absence is `Detached`; only application deletion collects.
 
 **Re-targeting a same-name successor application.** Matching the owner by name instead of UID would let a recreated application inherit exposure, and minted addresses, it never asked for.
+
+**Selecting a VM's address with `endpoint.network` and `endpoint.address` fields.** The attachment would name a network of the VM and, optionally, one of its addresses, and the controller would map them to a claim through labels the VM chart sets. That puts VM vocabulary into a resource that serves every application kind, and makes the controller depend on one chart's labelling scheme to find an object the tenant can name directly. A PortClaim reference needs neither.
 
 **Doing nothing.** The five render paths, the unguarded type flips, the one-endpoint-one-address ceiling and the missing address selection stay, and #35's claims have nothing to attach to.
 
