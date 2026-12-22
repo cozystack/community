@@ -8,14 +8,14 @@
 
 ## Overview
 
-A tenant gets its own volume encryption key the first time it uses a tenant-key StorageClass, with nothing to type. The owner of the `Tenant` locks or destroys the key with one field in the `Tenant` values, and destroy has a grace period. Core only projects that field into namespace labels; a small key controller in the linstor package writes the key and reports status in a `VolumeKey` object the tenant can read. A tenant that wants control on its own side brings its own key Secret, typically from its own KMS.
+A tenant gets its own volume encryption key the first time it uses a tenant-key StorageClass, with nothing to type. The owner of the `Tenant` locks or destroys the key with one field in the `Tenant` values, and destroy has a grace period. Core only renders that field into a ConfigMap in the tenant namespace; a small key controller in the linstor package writes the key, locks it by moving the Secret away, and reports status in a `VolumeKey` object the tenant can read. A tenant that wants control on its own side brings its own key Secret, typically from its own KMS.
 
 ## Scope and related proposals
 
-- [Per-volume encryption with namespace-scoped keys](../tenant-volume-encryption/README.md) (merged) is the backend: the driver, the key Secret format with its local and KMS sources, the lock label check.
+- [Per-volume encryption with namespace-scoped keys](../tenant-volume-encryption/README.md) (merged) is the backend: the driver, the key Secret format with its local and KMS sources. The driver knows nothing about lock and destroy; it opens a volume when kubelet hands it a key.
 - [Tenant-supplied secrets by reference](https://github.com/cozystack/community/pull/82) is how a tenant will bring its own key Secret; see Compatibility with #82.
 - [User secrets API](../user-secrets-api/README.md) owns platform-generated credentials and has no write path for tenant secrets. The platform key here is written by a controller, not taken from the tenant through an API.
-- Out of scope: keys the platform never stores in any form, several keys per tenant, tenant-key volumes in `tenant-root`.
+- Out of scope: keys the platform never stores in any form, several keys per tenant.
 
 ## Decisions
 
@@ -23,9 +23,8 @@ None yet. Decision records go to `./decisions/` as implementation proceeds.
 
 ## Context
 
-- The backend opens a tenant-key volume only when kubelet can read `default.encryption-key` in the PVC's namespace and, with the lock check on, the namespace label allows it.
-- Tenants write `apps.cozystack.io/*` only and cannot read or write Secrets. Tenant settings live in `Tenant` values, and the `Tenant` object sits in the parent's namespace.
-- The tenant chart already projects settings into namespace labels: `namespace.cozystack.io/ingress`, `etcd`, `monitoring` and others. It renders no namespace for `tenant-root`, which `cozystack-basics` creates with its own labels, and the `tenant-root` `Tenant` lives in `tenant-root` itself.
+- The backend opens a tenant-key volume only when kubelet can read `default.encryption-key` in the PVC's namespace. Without that Secret, kubelet fails the mount with "secret not found" and never calls the driver.
+- Tenants write `apps.cozystack.io/*` only and cannot write Secrets or ConfigMaps. Tenant settings live in `Tenant` values, and the `Tenant` object sits in the parent's namespace, except for `tenant-root`, whose `Tenant` lives in `tenant-root` itself.
 - Cozystack is moving towards parts released separately (#106): core does not know storage details, and links between parts are contracts.
 
 ### The problem
@@ -38,20 +37,21 @@ None yet. Decision records go to `./decisions/` as implementation proceeds.
 - A tenant gets a key without typing anything, on its first tenant-key volume.
 - Lock, unlock and destroy through one field in `Tenant` values, with a grace period on destroy.
 - Key state visible to the tenant and to integrators as conditions with stable reasons.
-- No component reads the key to lock or destroy it, and nobody but the key controller can delete a platform key.
-- Core changes only by projected labels; no new API in cozystack-api, no cryptography in Cozystack beyond generating random bytes.
+- Nobody but the key controller can delete or replace a platform key.
+- Core changes only by one rendered ConfigMap; no new API in cozystack-api, no change in the driver, no cryptography in Cozystack beyond generating random bytes.
 
 ### Non-goals
 
 - A passphrase layer: a passphrase that wraps a platform-generated key adds nothing a tenant can rely on.
 - Moving between modes while a key exists; a volume moves to another key by a CDI copy.
+- Lock and destroy in the external mode; there they happen in the tenant's own store or KMS.
 - Counting ciphertext backups; that needs Velero objects, and the VM backup side can add it later.
 
 ## Design
 
 ### How it works
 
-**1. The operator creates a tenant-key class.** The full class is in the backend proposal; the key controller finds tenant-key classes by their label. Tenant-key classes are not offered to `tenant-root` for now. The key controller acts only in namespaces that carry the `encryption-mode` label, and `tenant-root` has none.
+**1. The operator creates a tenant-key class.** The full class is in the backend proposal; the key controller finds tenant-key classes by their label.
 
 ```yaml
 apiVersion: storage.k8s.io/v1
@@ -62,7 +62,7 @@ metadata:
     encryption.cozystack.io/mode: tenant-key
 ```
 
-**2. The tenant gets a key.** `platform` is the default mode. The tenant chart projects `encryption` into namespace labels. On the first PVC in a tenant-key class in a namespace without a key, the key controller generates 32 random bytes and a `kek-id` and creates the Secret. The pod waits in `ContainerCreating` until then.
+**2. The tenant gets a key.** `platform` is the default mode. The tenant chart renders the `encryption` values into a ConfigMap `volume-encryption` in the tenant namespace, the same way for every tenant, `tenant-root` included. On the first PVC in a tenant-key class in a namespace without a key, the key controller generates 32 random bytes and a `kek-id` and creates the Secret. The pod waits in `ContainerCreating` until then.
 
 ```yaml
 apiVersion: apps.cozystack.io/v1alpha1
@@ -78,13 +78,14 @@ spec:
 
 ```yaml
 apiVersion: v1
-kind: Namespace
+kind: ConfigMap
 metadata:
-  name: tenant-acme
-  labels:
-    namespace.cozystack.io/encryption-mode: platform
-    namespace.cozystack.io/encryption-state: Active
-    namespace.cozystack.io/encryption-key-generation: "1"
+  name: volume-encryption
+  namespace: tenant-acme
+data:
+  mode: platform
+  state: Active
+  keyGeneration: "1"
 ---
 apiVersion: v1
 kind: Secret
@@ -97,10 +98,7 @@ metadata:
 data:
   kek-id: <g1-random>             # the controller puts the key generation into its kek-ids
   kek: <base64 of 32 random bytes>
-  lock-label: <base64 of "required">
 ```
-
-`lock-label: required` tells the node plugin that this key is managed: from now on a missing `encryption-state` label means refuse, not `Active` (see Missing labels).
 
 **3. The tenant creates a VM disk.** Picking the class is the only opt-in. A disk from a golden image is a CDI copy under the tenant's key, so it costs its full size on every replica.
 
@@ -118,15 +116,15 @@ spec:
   storageClass: replicated-tenant-key
 ```
 
-**4. Lock.** The owner sets `state: Locked`, and the chart sets the namespace label. The node plugin refuses to stage with `KeyLocked`. Open volumes stay open until their pod stops; nothing opens again. The Secret stays where it is, and nobody reads it. `state: Active` unlocks.
+**4. Lock.** The owner sets `state: Locked`. The key controller moves `default.encryption-key` to `default.disabled-encryption-key`: it creates the target first, then deletes the source. Kubelet no longer finds the key, so nothing opens again; open volumes stay open until their pod stops. The pod shows "secret not found", and `VolumeKey` says why (`KeyLocked`). `state: Active` moves the Secret back. A crash between the two steps leaves both Secrets, and the controller converges to the desired state on its next pass.
 
 ```yaml
 spec:
   encryption:
-    state: Locked                 # namespace label Locked; VolumeKey reason KeyLocked
+    state: Locked                 # Secret moved aside; VolumeKey reason KeyLocked
 ```
 
-**5. Destroy.** The owner sets `state: Destroyed`. It acts as a lock at once: the node plugin refuses with `KeyDestroyPending`, since the key still exists and the destroy can be cancelled. The key controller records the deletion time, a grace period ahead, in the `VolumeKey` status; the period is a linstor package setting, 7 days by default. Setting `Active` within it cancels. After it, the controller deletes the Secret, but never while volumes under the key are open; it waits and lists them under `VolumesOpen`. Once deleted, every volume, snapshot and ciphertext backup under the key is unreadable, final when the etcd backup retention period has passed.
+**5. Destroy.** The owner sets `state: Destroyed`. The controller moves the Secret aside at once, as for a lock, and records the deletion time, a grace period ahead, in the `VolumeKey` status; the period is a linstor package setting, 7 days by default. Setting `Active` within it cancels and moves the Secret back. After it, the controller deletes the Secret, but never while volumes under the key are open; it waits and lists them under `VolumesOpen`. Once deleted, every volume, snapshot and ciphertext backup under the key is unreadable, final when the etcd backup retention period has passed.
 
 ```yaml
 spec:
@@ -136,7 +134,7 @@ spec:
 
 Nothing deletes the PVCs, PVs and snapshots under a destroyed key: they keep taking storage and quota until the tenant or the provider deletes the applications that own them. `VolumeKey` keeps counting them, so it is visible what is left.
 
-**6. A new key.** The controller never mints a key while any volume or snapshot in the namespace records a `kek-id`, unless the owner asked for a new one by raising `encryption.keyGeneration`. Without that guard, a lost `VolumeKey` or a namespace restored from Velero would give the next PVC a new KEK, and the existing volumes would fail with `KeyMismatch` as if the old key had come back. The rule does not rest on `VolumeKey` at all; see Key generations.
+**6. A new key.** The controller never mints a key while any volume or snapshot in the namespace records a `kek-id`, unless the owner asked for a new one by raising `encryption.keyGeneration`. Without that guard, a lost `VolumeKey` or a namespace restored from Velero would give the next PVC a new KEK, and the existing volumes would fail with `KeyMismatch` as if the old key had come back.
 
 ```yaml
 spec:
@@ -151,27 +149,13 @@ There is no rotation in the platform mode. A tenant that wants a new key without
 
 The `Tenant` object lives in its parent's namespace, so its owner, the parent tenant or the provider, sets `encryption.state`. In the platform mode a tenant cannot lock or destroy its own key, and that is intended: lock and destroy are the provider's decisions, made on the tenant's request. A provider that exposes them to end users does it through its own layer that edits the `Tenant`. A tenant that wants control on its own side uses the external mode with its own KMS.
 
-`tenant-root` is the exception, since its `Tenant` lives in its own namespace and the chart sets no labels there. That is why tenant-key volumes stay out of `tenant-root` for now.
+`tenant-root` works like any other tenant. Its `Tenant` lives in its own namespace, so its admins control their own key, which is fine: they are the platform admins.
 
-Each tenant's state is its own. Locking a parent does not lock its children, unlike `ingress` or `etcd`, which children inherit. Deleting a parent tenant deletes the namespaces of all descendants, which own-reference their parent's namespace, and with them every descendant's key at once.
-
-### Missing labels
-
-The node plugin has to tell a namespace the key controller has not dealt with yet from one whose label was removed. The label cannot say it, since it is the thing that is missing. The key can: the controller writes `lock-label: required` into every Secret it creates, and the node plugin receives it with the key on every stage.
-
-| Secret says `lock-label: required` | `encryption-state` label | Node plugin |
-|---|---|---|
-| no | missing | opens; nobody manages the lock here, as on plain Piraeus or for an operator-written key |
-| no or yes | `Active` | opens |
-| no or yes | `Locked` | refuses, `KeyLocked` |
-| no or yes | `Destroyed` | refuses, `KeyDestroyPending` |
-| yes | missing, or the lock check is off | refuses, `LockStateMissing` |
-
-Once the Secret is deleted, kubelet cannot fetch it and never calls the node plugin, so `KeyDestroyed` is a `VolumeKey` reason, not a stage reason. An external writer may set `lock-label: required` too, to get the same fail-closed behaviour.
+Each tenant's state is its own. Locking a parent does not lock its children. Deleting a parent tenant deletes the namespaces of all descendants, which own-reference their parent's namespace, and with them every descendant's key at once.
 
 ### Key generations
 
-The controller puts the key generation into the `kek-id`s it mints, for example `g2-` followed by random characters. Each volume records the `kek-id` it was formatted with, and snapshots carry it, in the volume records the driver keeps in LINSTOR. The controller reads those records, so it knows which keys still have data and of which generation, without `VolumeKey` and without the Secret.
+The controller puts the key generation into the `kek-id`s it mints, for example `g2-` followed by random characters. Each volume records the `kek-id` it was formatted with, and snapshots carry it, in the volume records the driver keeps in LINSTOR. The controller reads those records, so it knows which keys still have data and of which generation, without relying on `VolumeKey`.
 
 | Volumes or snapshots recording a `kek-id` | Requested `keyGeneration` | Controller |
 |---|---|---|
@@ -180,15 +164,13 @@ The controller puts the key generation into the `kek-id`s it mints, for example 
 | some, of the same or a higher generation | not higher | creates nothing; `NewKeyBlocked`, with the count of volumes and snapshots that hold the old `kek-id` |
 | some, with a `kek-id` the controller did not mint | any | creates nothing; `ModeChangeBlocked` (the namespace had an external key) |
 
-Raising `keyGeneration` while a platform key exists does nothing: the Secret is there, so the create gets `AlreadyExists`. A new generation starts only after a destroy has completed.
+Raising `keyGeneration` while a platform key exists, active or moved aside, does nothing. A new generation starts only after a destroy has completed.
 
 ### Mode changes
 
-A mode change while a key exists is refused, because both directions break something. From `platform` to `external`, External Secrets Operator would adopt the existing unowned Secret and overwrite the KEK. From `external` to `platform`, a destroy would delete a Secret that its writer recreates at once.
+A mode change while a key exists is refused, because both directions break something. From `platform` to `external`, External Secrets Operator would adopt the existing unowned Secret and overwrite the KEK. From `external` to `platform`, a destroy would delete a Secret that its writer recreates at once. The controller keeps acting on the mode the key was created under and reports `ModeChangeBlocked` until the owner sets the mode back, or until the key is destroyed and no volume records it.
 
-The controller keeps acting on the mode the key was created under and reports `ModeChangeBlocked` until the owner sets the mode back, or until the key is destroyed and no volume records it. The admission policy below also stops anyone, ESO included, from updating a Secret the controller created.
-
-`Destroyed` in the external mode is a lock only: the node plugin refuses, and the controller deletes nothing and reports `DestroyedAsLock`. Destruction happens in the tenant's store or KMS.
+In the external mode the controller never touches the Secret, so `Locked` and `Destroyed` cannot work there. The controller reports `StateNotSupported` instead of accepting them silently; revocation happens in the tenant's store or KMS.
 
 ### The key controller
 
@@ -196,17 +178,25 @@ A small controller in the linstor package, as its own deployment. It is not part
 
 | | |
 |---|---|
-| Watches | PVCs and StorageClasses for tenant-key classes; tenant namespace labels; PVs, VolumeAttachments and VolumeSnapshots for counts and open PVCs; the volume records in LINSTOR for `kek-id`s; node plugin Events for `KmsAccessDenied` |
-| Writes | the key Secret (`create` and `delete` only, never `get`); the `VolumeKey` status |
-| Never | reads a key Secret, updates it, or touches a Secret in the external mode |
+| Reads | the `volume-encryption` ConfigMap; PVCs and StorageClasses for tenant-key classes; PVs, VolumeAttachments and VolumeSnapshots for counts and open PVCs; the volume records in LINSTOR for `kek-id`s; node plugin Events for `KmsAccessDenied` |
+| Secrets | `get` and `delete` limited by `resourceNames` to `default.encryption-key` and `default.disabled-encryption-key`; `create`, which RBAC cannot limit by name, narrowed by the admission policy below |
+| Writes | the two key Secrets; the `VolumeKey` status |
 
-`create` and `delete` on Secrets cannot be limited by name in RBAC, so a ValidatingAdmissionPolicy in the linstor package narrows them:
+The controller can read the key, since moving a Secret means copying its data. It generates the key in the first place, so this adds no reader that was not there already.
 
-- The key controller's ServiceAccount may create and delete only Secrets named `default.encryption-key`, only in tenant namespaces other than `tenant-root`.
-- In a namespace labelled `encryption-mode: platform`, nobody else may create `default.encryption-key`.
-- A Secret labelled `app.kubernetes.io/managed-by: cozystack-key-controller` may be deleted only by the key controller, and updated by nobody. The namespace controller deleting a namespace is the one exception.
+No ConfigMap in a namespace means the controller creates and changes nothing there.
 
-Without the second and third rule, a `kubectl delete secret` would shred a tenant at once, with no grace period, while `VolumeKey` still said `KeyActive`.
+### Admission policy
+
+The linstor package ships ValidatingAdmissionPolicies that take the `volume-encryption` ConfigMap as a parameter. A binding's `paramRef` names the ConfigMap and leaves its namespace unset, so Kubernetes looks it up in the namespace of the request, and `parameterNotFoundAction` says what an absent ConfigMap means. Since that action is per binding, the rules that need different answers are separate policies:
+
+| Policy | Applies to | Rule | Without the ConfigMap |
+|---|---|---|---|
+| Controller scope | the key controller's ServiceAccount, on any Secret | only the two key names, only where the ConfigMap says `platform` | denied |
+| Platform key guard | anyone else, on the two key names | create, update and delete denied where the ConfigMap says `platform` | allowed |
+| Managed Secret guard | any Secret labelled `app.kubernetes.io/managed-by: cozystack-key-controller` | only the key controller may create or delete it; nobody updates it | not used, no parameter |
+
+The namespace controller, deleting a namespace, is exempt from the second and third. The third rule reads the label from the existing object, so it still holds after the ConfigMap's mode was flipped to `external` while a platform key exists: ESO cannot adopt or overwrite the key, and a `kubectl delete secret` cannot shred a tenant past its grace period.
 
 ### Status: `VolumeKey`
 
@@ -241,13 +231,13 @@ The reasons are stable, so integrators build on them:
 |---|---|---|
 | `KeyActive` | True | the platform key is in place |
 | `External` | True | the external mode; the controller does not touch the Secret |
-| `KeyLocked` | False | `state: Locked` |
+| `KeyLocked` | False | `state: Locked`; the Secret is moved aside |
 | `DestroyPending` | False | `state: Destroyed` within the grace period; `status.deletionAt` holds the time |
 | `VolumesOpen` | False | the grace period is over; the controller waits for the PVCs in `openVolumes` to close |
 | `KeyDestroyed` | False | the Secret is deleted |
-| `DestroyedAsLock` | False | `state: Destroyed` in the external mode; a lock only, destruction happens in the tenant's store |
 | `NewKeyBlocked` | False | no key, and volumes or snapshots still record an old `kek-id`; a new key needs a higher `keyGeneration` |
-| `ModeChangeBlocked` | False | the mode label differs from the mode the existing key was created under |
+| `ModeChangeBlocked` | False | the mode differs from the mode the existing key was created under |
+| `StateNotSupported` | False | `Locked` or `Destroyed` in the external mode |
 | `KeyMissing` | False | no tenant-key volume yet in the platform mode |
 | `KmsAccessDenied` | False | the external mode with a KMS source, and the node plugin reports the token revoked or the key disabled, so the provider sees that a revocation took effect |
 
@@ -255,20 +245,11 @@ The backend records an Event on the PVC on every open and close, with the node a
 
 ### Contract with the tenant chart
 
-The labels are a contract between the tenant chart in core and the key controller in the linstor package, and they live in cozystack, not in the driver. The driver only knows the state label, whose key it gets as a flag, and the Secret format, which the backend's contract covers.
-
-| Item | Written by | Read by |
-|---|---|---|
-| `namespace.cozystack.io/encryption-state` | tenant chart | node plugin (key from a flag), key controller |
-| `namespace.cozystack.io/encryption-mode` | tenant chart | key controller, admission policy |
-| `namespace.cozystack.io/encryption-key-generation` | tenant chart | key controller |
-| `lock-label: required` in the key Secret | key controller, optionally an external writer | node plugin |
-
-Each side checks the contract in its own CI against shared fixtures: helm-unittest in the tenant chart, unit tests in the key controller.
+The `volume-encryption` ConfigMap is the one link between core and the linstor package, so it is a written contract in cozystack: `mode` (`platform` or `external`), `state` (`Active`, `Locked` or `Destroyed`) and `keyGeneration` (an integer, default 1). The tenant chart checks what it renders against shared fixtures in helm-unittest, and the key controller checks that it reads the same fixtures in its unit tests. The driver is not part of it.
 
 ### External mode
 
-`mode: external` means someone other than the key controller writes `default.encryption-key`, and the controller never touches it: it creates nothing, deletes nothing and reads nothing. The namespace label still works, so the owner can lock an external key too.
+`mode: external` means someone other than the key controller writes `default.encryption-key`, and the controller never touches it: it creates nothing, moves nothing, deletes nothing.
 
 Today, before #82, only the operator, or a provider's own layer, can put that Secret in place. Either backend source works. A KMS-source Secret written by the operator already gives the tenant a key that lives in its own OpenBao or Vault: the tenant locks by revoking the token, destroys by destroying the transit key, and sees every unwrap in its audit log. Whoever wrote the Secret renews the token.
 
@@ -305,14 +286,14 @@ Three caveats:
 
 ### Compatibility with #82
 
-When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's references, from which the tenant chart renders the `ExternalSecret` above. The mode, the state, the labels, the Secret name and its format do not change, and `default.encryption-key` joins #82's reserved Secret names. `keyRef` is deliberately not introduced now, so its shape follows #82 instead of fixing it in advance.
+When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's references, from which the tenant chart renders the `ExternalSecret` above. The mode, the state, the ConfigMap, the Secret names and the format do not change, and both key Secret names join #82's reserved Secret names. `keyRef` is deliberately not introduced now, so its shape follows #82 instead of fixing it in advance.
 
 ### Disaster recovery and tenant deletion
 
 | Case | Result |
 |---|---|
 | Tenant restore through RestoreJob, same namespace | works |
-| Platform DR from an etcd backup | the key Secret comes back with etcd; no export needed |
+| Platform DR from an etcd backup | the key Secret comes back with etcd, in whichever of the two names it had; no export needed |
 | Platform restore from Velero only | platform keys are gone; the restored volumes keep their `kek-id`, so the controller reports `NewKeyBlocked` instead of minting a key; open question 1 |
 | KMS-source key, restore anywhere | the wrapped KEK travels in the LUKS2 header, so it opens wherever the tenant's KMS is reachable |
 | Moving a tenant to another cluster | a migration, out of scope |
@@ -324,30 +305,31 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 - Tenants read `VolumeKey` `default` in their namespace.
 - The linstor package gains a grace period setting, 7 days by default.
 - No application API changes. Tenants opt in by picking a tenant-key class; the console marks those classes by their label.
-- Tenant guide: the two modes; that lock and destroy of a platform key are requested from the provider; the grace period; the explicit new key; that deleting a parent tenant destroys the keys of all descendants, and locking a parent does not lock its children; that PVCs, PVs and snapshots under a destroyed key stay until their applications are deleted; tenant deletion as an immediate crypto-shred; the etcd retention rule; the event TTL.
-- Operator guide: no tenant-key classes for `tenant-root`; locked keys block live migration during drains; a disk from a golden image costs its full size on every replica, and `fstrim` in the guest gives space back.
+- Tenant guide: the two modes; that lock and destroy of a platform key are requested from the provider, and that the external mode has neither; that a locked volume shows "secret not found" on the pod and the reason in `VolumeKey`; the grace period; the explicit new key; that deleting a parent tenant destroys the keys of all descendants, and locking a parent does not lock its children; that PVCs, PVs and snapshots under a destroyed key stay until their applications are deleted; tenant deletion as an immediate crypto-shred; the etcd retention rule; the event TTL.
+- Operator guide: locked keys block live migration during drains; a disk from a golden image costs its full size on every replica, and `fstrim` in the guest gives space back.
 
 | Component | Change |
 |---|---|
-| tenant chart | the `encryption` values and their namespace labels |
-| linstor package | the key controller, the `VolumeKey` CRD, the tenant-view ClusterRole, the admission policy, the grace period setting; the lock check in the node plugin (backend proposal) |
-| cozystack-api, cozystack-controller | no change |
+| tenant chart | the `encryption` values and the `volume-encryption` ConfigMap |
+| linstor package | the key controller, the `VolumeKey` CRD, the tenant-view ClusterRole, the admission policies, the grace period setting |
+| blockstor-csi, cozystack-api, cozystack-controller | no change |
 
 ## Upgrade and rollback compatibility
 
 - Additive: nothing happens until a tenant-key class exists and a tenant uses it.
-- Existing tenant namespaces get the labels when the tenant chart next reconciles. The key controller creates no key before the labels are there, so no managed key ever meets a namespace without them.
-- The earlier draft's `encryptionkeys` API and its moved `default.disabled-encryption-key` Secrets are not shipped; test Secrets made with them are recreated.
-- Rolling back the key controller leaves Secrets in place and volumes keep opening; lock still works through the label; new keys are not created and a pending destroy does not complete. Removing the admission policy with it reopens the out-of-band delete.
+- Existing tenant namespaces get the ConfigMap when the tenant chart next reconciles; until then the controller does nothing there.
+- The earlier draft's `encryptionkeys` API is not shipped; test Secrets made with it are recreated.
+- Rolling back the key controller leaves both Secrets where they are, so a locked key stays locked and an active one keeps opening; new keys are not created and a pending destroy does not complete. Removing the admission policies with it reopens the out-of-band delete.
 
 ## Security
 
 - Platform mode: the platform generates and stores the key. Platform administrators, anyone with etcd access and anyone with an etcd backup can read it while it exists. Destroy is final once the etcd backup retention period has passed, and the operator guide requires that period to be documented.
-- The key controller can create and delete only `default.encryption-key` in tenant namespaces, and cannot read it. Nobody else can create a platform key, delete it or update it, namespace deletion aside. Lock and destroy need no read of the key anywhere.
-- A removed state label does not unlock a managed key: the node plugin fails closed once the Secret says `lock-label: required`.
+- The key controller can read the key: it moves the Secret by copying it. It generates the key anyway, so it is the one reader the design cannot avoid.
+- The key controller can create and delete only the two key Secrets, only in namespaces whose ConfigMap says `platform`. Nobody else can create, update or delete them there, and nobody can update or delete a Secret the controller created, namespace deletion aside.
+- Tenants cannot write the `volume-encryption` ConfigMap, so they cannot change their own mode or state; it comes from the `Tenant` owner through the chart.
 - External mode with a raw key: the same exposure in etcd, and nothing in Cozystack reads it.
 - External mode with a KMS source: the platform can unwrap while the tenant grants access. Revocation stops it from fetching the key again but does not help against a KEK already taken; the backend proposal lists this and how to narrow the token.
-- Only the owner of the `Tenant`, the parent tenant or the provider, can change `encryption`, because the `Tenant` lives in the parent's namespace. In the platform mode a tenant cannot lock or destroy its own key; those are the provider's decisions on the tenant's request. A tenant that needs the control itself uses the external mode with its own KMS.
+- Only the owner of the `Tenant`, the parent tenant or the provider, can change `encryption`. In the platform mode a tenant cannot lock or destroy its own key; those are the provider's decisions on the tenant's request. A tenant that needs the control itself uses the external mode with its own KMS.
 - `VolumeKey` carries no key material, only IDs, counts, PVC names and conditions, so tenant-view access to it is safe.
 - The grace period guards against a mistaken destroy; it also means a destroy is not immediate. A provider that needs an immediate shred deletes the tenant or uses a KMS key.
 
@@ -357,29 +339,29 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 |---|---|
 | Key controller down when the first PVC appears | the pod waits until the Secret is written |
 | Two PVCs at once in a namespace without a key | the Secret is created once; the loser gets `AlreadyExists` |
+| Controller crash in the middle of a move | both Secrets exist for a moment; the next pass finishes the move in the direction of the desired state |
 | `Locked` or `Destroyed` during a drain | live-migration targets cannot stage; the drain blocks on those VMs |
-| The label lags behind the values | lock takes effect when Flux reconciles the tenant chart; open volumes are not affected either way |
-| The state label removed by hand | the node plugin refuses with `LockStateMissing` for a managed key; the chart puts the label back on its next reconcile |
+| The ConfigMap lags behind the values | lock takes effect when Flux reconciles the tenant chart; open volumes are not affected either way |
 | Destroy due with volumes open | the controller waits; `VolumesOpen` with the PVC names |
-| `Active` set during the grace period | the deletion time is dropped; nothing was moved, so volumes open again at once |
+| `Active` set during the grace period | the deletion time is dropped and the Secret is moved back |
 | `Active` after `KeyDestroyed`, `keyGeneration` not raised | no new key; pods wait; `NewKeyBlocked` while old volumes or snapshots exist |
 | `VolumeKey` deleted, or the namespace restored from Velero without the Secret | the controller rebuilds `VolumeKey` from the volume records and mints nothing while they hold a `kek-id`; `NewKeyBlocked` |
 | Mode changed while a key exists | nothing changes; `ModeChangeBlocked` |
+| `Locked` or `Destroyed` in the external mode | nothing changes; `StateNotSupported` |
 | `mode: external` with no Secret | nothing is created; pods wait with a kubelet event |
-| A tenant-key PVC in `tenant-root`, or in a namespace not yet labelled | no key is created; pods wait with a kubelet event |
+| No `volume-encryption` ConfigMap | the controller does nothing in that namespace; the admission guard does not apply there |
 | External KMS token revoked | stage fails with `KmsAccessDenied`; `VolumeKey` shows it |
 
 ## Testing
 
-- Unit, key controller: Secret creation on the first PVC and only once, with `lock-label: required`; no `get` on Secrets in its RBAC; destroy with the grace period from the setting, cancel, and the wait for open volumes; every row of the key generation table; mode changes blocked in both directions; nothing written in `external` mode, in `tenant-root` or in a namespace without the labels; every condition reason.
-- Admission policy: the controller cannot create or delete another Secret; nobody else can create, update or delete a platform key; namespace deletion still works.
-- helm-unittest: the tenant chart projects the labels; the linstor package ships the controller, the CRD, the policy and the aggregated ClusterRole.
-- Contract: the labels and the Secret the controller writes match the shared fixtures, on each side.
-- E2E: a tenant gets a key on its first tenant-key PVC and reads its `VolumeKey`; lock blocks a new pod and unlock lets it start; destroy cancelled within the grace period; destroy makes a restore unreadable; `Active` after destroy gives no key until the generation is raised; a deleted `VolumeKey` does not lead to a new key; `kubectl delete` of the key Secret is denied; a removed label fails closed; tenant deletion removes the key; an operator-written KMS-source Secret opens volumes, and a revoked token shows as `KmsAccessDenied`.
+- Unit, key controller: Secret creation on the first PVC and only once; lock, unlock and destroy as moves, including a crash between the two steps; the grace period from the setting, cancel, and the wait for open volumes; every row of the key generation table; mode changes blocked in both directions; `StateNotSupported` in the external mode; nothing done without the ConfigMap; every condition reason.
+- Admission policies: the controller cannot touch another Secret, or a key Secret outside the platform mode; nobody else can create, update or delete a platform key; a managed Secret stays protected after the mode is flipped; namespace deletion still works; an absent ConfigMap denies the controller and allows everyone else.
+- helm-unittest: the tenant chart renders the ConfigMap for every tenant, `tenant-root` included, and it matches the contract fixtures; the linstor package ships the controller, the CRD, the policies and the aggregated ClusterRole.
+- E2E: a tenant gets a key on its first tenant-key PVC and reads its `VolumeKey`; lock blocks a new pod and unlock lets it start; destroy cancelled within the grace period; destroy makes a restore unreadable; `Active` after destroy gives no key until the generation is raised; a deleted `VolumeKey` does not lead to a new key; `kubectl delete` of the key Secret is denied; tenant deletion removes the key; the same in `tenant-root`; an operator-written KMS-source Secret opens volumes, and a revoked token shows as `KmsAccessDenied`.
 
 ## Rollout
 
-1. The tenant chart labels; the key controller with `VolumeKey`, the admission policy and the grace period setting in the linstor package; the lock check on in the node plugin, with the backend follow-ups for `lock-label` and `KeyDestroyPending`.
+1. The tenant chart ConfigMap; the key controller with `VolumeKey`, the admission policies and the grace period setting in the linstor package.
 2. External mode, which needs nothing beyond leaving the Secret alone.
 3. Tenant and operator guides.
 4. After #82: `encryption.keyRef`.
@@ -394,13 +376,12 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 | Option | Why not |
 |---|---|
 | A write-only `core.cozystack.io` API, `encryptionkeys` with `set`, `lock`, `unlock`, a passphrase wrapping a platform-generated KEK (the earlier draft) | the tenant's bytes never touch the data, so the passphrase only adds steps. #74 leaves tenant-supplied secrets to #82, and #82 rejects a write-only aggregated API. It adds API kinds for one feature and puts Argon2id, AES-GCM and HKDF into cozystack-api |
+| Lock as a namespace label that the node plugin checks on stage (an earlier version of this proposal) | it kept the controller from reading the key and gave a clear stage error instead of "secret not found". But it put platform state into the driver, needed rules for a missing label (when it means `Active` and when it means refuse), and did not reach `tenant-root`, whose namespace the tenant chart does not render |
 | Key management in cozystack-controller, status in the `Tenant` | core would know storage keys, and the tenant does not see its `Tenant` in the parent's namespace |
 | Key controller inside blockstor-csi | the fork would carry Cozystack-specific code and drift from upstream linstor-csi |
-| Lock by moving the Secret to `default.disabled-encryption-key` | Kubernetes cannot rename, so whoever moves the Secret reads the key |
 | A new key on the first PVC after destroy | old volumes and backups fail with `KeyMismatch`, and it looks like the old key came back |
 | The "no new key" guard kept in `VolumeKey` | a deleted or restored `VolumeKey` would let the next PVC mint a key; the volume records cannot be lost that way |
-| The controller marking namespaces it has seen | it would write a core object owned by the tenant chart; the marker in the Secret travels with the key to the node plugin |
-| A missing label always meaning refuse | every namespace on plain Piraeus and every operator-written key would stop opening |
+| One admission policy for the controller and everyone else | `parameterNotFoundAction` is per binding, and the controller must be denied where everyone else is allowed |
 | A passphrase the tenant sets, stored by the platform | the platform stores what the tenant typed, so the tenant gains nothing it can rely on |
 | A per-tenant KMS as the only mode | every tenant would need a KMS; the platform mode covers tenants that only need separation and crypto-shred |
 | Introducing `encryption.keyRef` now | its shape would be fixed before #82 decides how references look |
