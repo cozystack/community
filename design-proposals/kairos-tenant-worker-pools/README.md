@@ -291,6 +291,7 @@ The generated-class scheme, namespace-UID isolation, field cleanup and any versi
 - Registry import or join fails: Machine remains without a usable Node; whether it is replaced depends on MHC timing and maxUnhealthy. The unresolved recovery cause is UNKNOWN, not declared fixed here.
 - Tenant API Service is re-addressed: runtime-address changes alone do not change the bootstrap hash; rerunning the reconcile mechanism remains OQ7.
 - GPU attaches but image has no compatible driver: attachment alone does not make it usable. Talos/vGPU refusal is the explicit bootstrap-family exception.
+- A write that lowers a pool's GPUs or `maxReplicas` and is followed by a failing render leaves the pool as last rendered, while the GPU budget, which counts declared values ([gpudevice section 5](../gpudevice/README.md#5-budgets)), already counts the lower figure. The render fails this way, for example, on a missing class, or on a Kairos class that lists `vgpu` while the namespace is not entitled to vGPU ([0003](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md)).
 - Direct HelmRelease creates, including ComputePlane children, do not pass through the KubernetesNodes webhook. Their producer must choose explicit class semantics or intentionally retain legacy semantics.
 
 ## Testing
