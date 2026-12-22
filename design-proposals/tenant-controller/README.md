@@ -10,7 +10,7 @@
 
 ## Overview
 
-Phase 1 introduces TenantClaim and TenantAllocation and gives the controller the tenant namespace, `cozystack-values`, module releases and deletion. It leaves three things as they are: the logic inside the extra charts, the special handling of `tenant-root`, and the hierarchy encoded in namespace names. This proposal removes all three, and that makes it possible to move a tenant to another parent.
+Phase 1 introduces TenantClaim and TenantAllocation and gives the controller the tenant namespace, `cozystack-values`, module releases and deletion. It leaves three things as they are: the logic inside the extra charts, the special handling of `tenant-root`, and the hierarchy encoded in namespace names. This proposal removes all three, and that makes it possible to move a tenant to another parent. It also adds a new primary kind, `tenants.core.cozystack.io`.
 
 TODO: two paragraphs for a reader who stops here.
 
@@ -46,6 +46,7 @@ TODO: write it in the user's voice. Starting points:
 - No consumer derives the hierarchy from a namespace name.
 - New tenants get flat names `tenant-<hash>` of fixed length.
 - **A tenant can be moved to another parent** without renaming its namespace.
+- The primary Tenant kind is `tenants.core.cozystack.io`. `tenants.apps.cozystack.io` stays for compatibility.
 
 ### Non-goals
 
@@ -121,9 +122,30 @@ What we get: the namespace name length no longer depends on depth, and the hiera
 
 The hard parts are listed in [Open questions](#open-questions).
 
+### (e) Primary kind: `tenants.core.cozystack.io`
+
+After phase 1 the tenant is no longer "an application like any other": it is backed by a TenantClaim instead of a HelmRelease, and has its own REST and its own logic. So the primary kind becomes `tenants.core.cozystack.io`, next to the existing `tenantnamespaces`, `tenantmodules` and `tenantsecrets` in `core.cozystack.io`. It is served by cozystack-api as a projection onto TenantClaim, with the same schema the apps Tenant has.
+
+```yaml
+# Before
+apiVersion: apps.cozystack.io/v1alpha1
+kind: Tenant
+---
+# After: primary kind
+apiVersion: core.cozystack.io/v1alpha1
+kind: Tenant
+metadata: {name: dev-team-2, namespace: tenant-acme}
+spec:
+  monitoring: true
+  modules: {monitoring: {...}}
+# tenants.apps.cozystack.io keeps working: the same TenantClaim, a second path to it
+```
+
+Both kinds write into the same TenantClaim, so there is no second source: these are two addresses of one object, like different versions of one resource. Docs, examples, e2e and repository files move to `tenants.core.cozystack.io`; `tenants.apps.cozystack.io` stays for compatibility. This is new API surface. A kind in `core.cozystack.io` is close to permanent, so its schema is fixed the same as in apps, with no extensions of its own. When `tenants.apps.cozystack.io` can be removed is a separate decision.
+
 ## User-facing changes
 
-TODO. Starting points: `*.rootEnabled` disappears from Platform, new tenants get `tenant-<hash>` names, tenants can be moved.
+TODO. Starting points: `*.rootEnabled` disappears from Platform, new tenants get `tenant-<hash>` names, tenants can be moved, the primary kind is `tenants.core.cozystack.io` and docs show it.
 
 ## Upgrade and rollback compatibility
 
@@ -143,7 +165,7 @@ TODO. The Monitoring prototype from section (a) is already verified on a test cl
 
 ## Rollout
 
-TODO. Tentative order: (a) one module at a time, then (d) steps 1 and 2, then (c), then (d) step 3, then moving tenants.
+TODO. Tentative order: (a) one module at a time, then (d) steps 1 and 2, then (c), then (d) step 3, then moving tenants. (e) does not depend on the others.
 
 ## Open questions
 
@@ -155,7 +177,9 @@ TODO. Tentative order: (a) one module at a time, then (d) steps 1 and 2, then (c
 
 ## Alternatives considered
 
-TODO. Candidates: move RBAC and NetworkPolicy rendering to Go too (rejected in phase 1); keep the hierarchy in names and forbid moving; deterministic `tenant-<hash(parent, name)>`.
+- *Keep Tenant only in `apps.cozystack.io`.* Less surface, but a kind that is no longer backed by a HelmRelease stays in the "application is a chart" group. Rejected: the primary kind moves to `core`, apps stays for compatibility.
+
+TODO. Other candidates: move RBAC and NetworkPolicy rendering to Go too (rejected in phase 1); keep the hierarchy in names and forbid moving; deterministic `tenant-<hash(parent, name)>`.
 
 ---
 
