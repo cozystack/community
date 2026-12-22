@@ -25,7 +25,7 @@ The mechanism is a union with one member, **`loadBalancer`**. The name **`gatewa
 
 ## Decisions
 
-None yet.
+- [0001. An attachment selects one address of a VM by referencing its PortClaim, not by network and address fields](./decisions/0001-a-vm-address-is-selected-by-a-portclaim-reference.md)
 
 ## Context
 
