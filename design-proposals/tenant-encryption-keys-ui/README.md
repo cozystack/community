@@ -8,7 +8,7 @@
 
 ## Overview
 
-A tenant gets its own volume encryption key the first time it uses a tenant-key StorageClass, with nothing to type. The owner of the `Tenant` locks or destroys the key with one field in the `Tenant` values, and destroy has a grace period. Core only renders that field into a ConfigMap in the tenant namespace; a small key controller in its own package, `cozystack-encryption`, writes the key, locks it by moving the Secret away, and reports status in a `VolumeKey` object the tenant can read. A tenant that wants control on its own side brings its own key Secret, typically from its own KMS.
+A tenant gets its own volume encryption key the first time it uses a tenant-key StorageClass, with nothing to type. The owner of the `Tenant` locks or destroys the key with one field in the `Tenant` values, and destroy has a grace period. Core only renders that field into a ConfigMap in the tenant namespace; a small key controller in its own package, `cozystack-encryption`, writes the key, locks it by moving the Secret away, and reports status in a `VolumeEncryptionKey` object the tenant can read. A tenant that wants control on its own side brings its own key Secret, typically from its own KMS.
 
 ## Scope and related proposals
 
@@ -116,15 +116,15 @@ spec:
   storageClass: replicated-tenant-key
 ```
 
-**4. Lock.** The owner sets `state: Locked`. The key controller moves `default.encryption-key` to `default.disabled-encryption-key`: it creates the target first, then deletes the source. Kubelet no longer finds the key, so nothing opens again; open volumes stay open until their pod stops. The pod shows "secret not found", and `VolumeKey` says why (`KeyLocked`). `state: Active` moves the Secret back. A crash between the two steps leaves both Secrets, and the controller converges to the desired state on its next pass.
+**4. Lock.** The owner sets `state: Locked`. The key controller moves `default.encryption-key` to `default.disabled-encryption-key`: it creates the target first, then deletes the source. Kubelet no longer finds the key, so nothing opens again; open volumes stay open until their pod stops. The pod shows "secret not found", and `VolumeEncryptionKey` says why (`KeyLocked`). `state: Active` moves the Secret back. A crash between the two steps leaves both Secrets, and the controller converges to the desired state on its next pass.
 
 ```yaml
 spec:
   encryption:
-    state: Locked                 # Secret moved aside; VolumeKey reason KeyLocked
+    state: Locked                 # Secret moved aside; VolumeEncryptionKey reason KeyLocked
 ```
 
-**5. Destroy.** The owner sets `state: Destroyed`. The controller moves the Secret aside at once, as for a lock, and records the deletion time, a grace period ahead, in the `VolumeKey` status; the period is a setting of the `cozystack-encryption` package, 7 days by default. Setting `Active` within it cancels and moves the Secret back. After it, the controller deletes the Secret, but never while volumes under the key are open; it waits and lists them under `VolumesOpen`. Once deleted, every volume, snapshot and ciphertext backup under the key is unreadable, final when the etcd backup retention period has passed.
+**5. Destroy.** The owner sets `state: Destroyed`. The controller moves the Secret aside at once, as for a lock, and records the deletion time, a grace period ahead, in the `VolumeEncryptionKey` status; the period is a setting of the `cozystack-encryption` package, 7 days by default. Setting `Active` within it cancels and moves the Secret back. After it, the controller deletes the Secret, but never while volumes under the key are open; it waits and lists them under `VolumesOpen`. Once deleted, every volume, snapshot and ciphertext backup under the key is unreadable, final when the etcd backup retention period has passed.
 
 ```yaml
 spec:
@@ -132,9 +132,9 @@ spec:
     state: Destroyed              # DestroyPending during the grace period, then KeyDestroyed
 ```
 
-Nothing deletes the PVCs, PVs and snapshots under a destroyed key: they keep taking storage and quota until the tenant or the provider deletes the applications that own them. `VolumeKey` keeps counting them, so it is visible what is left.
+Nothing deletes the PVCs, PVs and snapshots under a destroyed key: they keep taking storage and quota until the tenant or the provider deletes the applications that own them. `VolumeEncryptionKey` keeps counting them, so it is visible what is left.
 
-**6. A new key.** The controller never mints a key while any volume or snapshot in the namespace records a `kek-id`, unless the owner asked for a new one by raising `encryption.keyGeneration`. Without that guard, a lost `VolumeKey` or a namespace restored from Velero would give the next PVC a new KEK, and the existing volumes would fail with `KeyMismatch` as if the old key had come back.
+**6. A new key.** The controller never mints a key while any volume or snapshot in the namespace records a `kek-id`, unless the owner asked for a new one by raising `encryption.keyGeneration`. Without that guard, a lost `VolumeEncryptionKey` or a namespace restored from Velero would give the next PVC a new KEK, and the existing volumes would fail with `KeyMismatch` as if the old key had come back.
 
 ```yaml
 spec:
@@ -155,7 +155,7 @@ Each tenant's state is its own. Locking a parent does not lock its children. Del
 
 ### Key generations
 
-The controller puts the key generation into the `kek-id`s it mints, for example `g2-` followed by random characters. Each volume records the `kek-id` it was formatted with, and snapshots carry it, in the volume records the driver keeps in LINSTOR. The controller reads those records through its backend driver, so it knows which keys still have data and of which generation, without relying on `VolumeKey`.
+The controller puts the key generation into the `kek-id`s it mints, for example `g2-` followed by random characters. Each volume records the `kek-id` it was formatted with, and snapshots carry it, in the volume records the driver keeps in LINSTOR. The controller reads those records through its backend driver, so it knows which keys still have data and of which generation, without relying on `VolumeEncryptionKey`.
 
 | Volumes or snapshots recording a `kek-id` | Requested `keyGeneration` | Controller |
 |---|---|---|
@@ -174,7 +174,7 @@ In the external mode the controller never touches the Secret, so `Locked` and `D
 
 ### The key controller
 
-A small controller, as its own deployment, in its own package, `packages/system/cozystack-encryption`, together with the tenant-view ClusterRole and the admission policies. The `VolumeKey` CRD ships in a chart of its own, `packages/system/cozystack-encryption-crd`, which the package depends on. It is not part of blockstor-csi, so the driver fork stays fit for upstream, and not part of cozystack-controller, so core does not know about storage keys. It is not part of the linstor package either, because nothing in the key lifecycle depends on LINSTOR; the next section separates the generic part from what a backend supplies. Like `packages/system/backup-controller` with `backups.cozystack.io`, it is an API group of its own with a controller outside core; it is not part of the aggregated cozystack-api. The CRD is split out the way `packages/system/application-definition-crd` is: both charts are components of one PackageSource, and the controller's component depends on the CRD's.
+A small controller, as its own deployment, in its own package, `packages/system/cozystack-encryption`, together with the tenant-view ClusterRole and the admission policies. The `VolumeEncryptionKey` CRD ships in a chart of its own, `packages/system/cozystack-encryption-crd`, which the package depends on. It is not part of blockstor-csi, so the driver fork stays fit for upstream, and not part of cozystack-controller, so core does not know about storage keys. It is not part of the linstor package either, because nothing in the key lifecycle depends on LINSTOR; the next section separates the generic part from what a backend supplies. Like `packages/system/backup-controller` with `backups.cozystack.io`, it is an API group of its own with a controller outside core; it is not part of the aggregated cozystack-api. The CRD is split out the way `packages/system/application-definition-crd` is: both charts are components of one PackageSource, and the controller's component depends on the CRD's.
 
 The platform enables the package only together with a backend that implements it, which today means blockstor-csi. If the backend's CRDs are not installed, the controller keeps running and retries. A count it cannot read is unknown, not zero, so it neither mints a key nor deletes one on it.
 
@@ -182,15 +182,15 @@ The platform enables the package only together with a backend that implements it
 |---|---|
 | Reads | the `volume-encryption` ConfigMap; PVCs and StorageClasses for tenant-key classes; PVs, VolumeAttachments and VolumeSnapshots for counts and open PVCs; the backend's volume records for `kek-id`s, in LINSTOR for blockstor-csi; node plugin Events for `KmsAccessDenied` |
 | Secrets | `get` and `delete` limited by `resourceNames` to `default.encryption-key` and `default.disabled-encryption-key`; `create`, which RBAC cannot limit by name, narrowed by the admission policy below |
-| Writes | the two key Secrets; the `VolumeKey` status |
+| Writes | the two key Secrets; the `VolumeEncryptionKey` status |
 
-The controller can read the key, since moving a Secret means copying its data. It generates the key in the first place, so this adds no reader that was not there already.
+The controller can read the key, since moving a Secret means copying its data. That adds no new reader to the platform: the controller generates the key, and cozystack-controller can already get, list and watch every Secret in the cluster.
 
 No ConfigMap in a namespace means the controller creates and changes nothing there.
 
 ### Generic part and backends
 
-Most of this proposal names no storage backend: the `encryption` values and the `volume-encryption` ConfigMap, the lifecycle (a key on the first PVC, lock as a move, destroy with a grace period and the wait for open volumes, key generations, the mode change guard), `VolumeKey` and its reasons, and the admission policies on the two Secret names. They live in the `cozystack-encryption` and `cozystack-encryption-crd` charts for that reason.
+Most of this proposal names no storage backend: the `encryption` values and the `volume-encryption` ConfigMap, the lifecycle (a key on the first PVC, lock as a move, destroy with a grace period and the wait for open volumes, key generations, the mode change guard), `VolumeEncryptionKey` and its reasons, and the admission policies on the two Secret names. They live in the `cozystack-encryption` and `cozystack-encryption-crd` charts for that reason.
 
 A backend supplies the rest through the driver interface the controller already uses, `pkg/encryptionkey/driver`: which StorageClasses are tenant-key classes and which class reads their ciphertext for backups, and how many volumes and snapshots record each `kek-id`, counted from the backend's own records. One part is not behind the interface yet. The fields of the key Secret, `kek-id`, `kek` and the KMS fields, are blockstor-csi's format and are fixed in `pkg/encryptionkey`, so a second backend would need its driver to supply its own format as well. Only blockstor-csi is implemented, and no extension point is added before a second backend has a user.
 
@@ -203,7 +203,7 @@ Trident and ceph-csi are possible later backends, as future work and not a promi
 | What a volume records | the passphrase names in use, `luksPassphraseNames` on the TridentVolume ([`volume.go:69`](https://github.com/NetApp/trident/blob/74a9fce95d13f9893af1686301ca6fb4504a86ca/storage/volume.go#L69)) | the KMS ID, encryption type and owner in the journal ([`voljournal.go:196-199`](https://github.com/ceph/ceph-csi/blob/593fd88f75b72a9630318bee349f19ac518516b7/internal/journal/voljournal.go#L196-L199)); the wrapped DEK in image metadata has no key ID ([`secretskms.go:165-172`](https://github.com/ceph/ceph-csi/blob/593fd88f75b72a9630318bee349f19ac518516b7/internal/kms/secretskms.go#L165-L172)) |
 | Rotation | the passphrase itself, at node stage, from the current and previous pair in the Secret ([`utils.go:102-170`](https://github.com/NetApp/trident/blob/74a9fce95d13f9893af1686301ca6fb4504a86ca/core/node/utils.go#L102-L170)) | the per-volume DEK only, through csi-addons ([`encryption.go:529-620`](https://github.com/ceph/ceph-csi/blob/593fd88f75b72a9630318bee349f19ac518516b7/internal/rbd/encryption.go#L529-L620)); the passphrase that wraps it has no previous slot |
 
-Three things would not carry over. The field names differ, so the controller would write a per-backend format. ceph-csi volumes record no key ID, so the two guards that read recorded `kek-id`s (no new key while old data exists, and the mode change guard) would have nothing to count there; Trident records names, and the controller could put the generation into the name it writes. Rotation means something different in each: this proposal has none, a new generation is a new key, while Trident rotates the passphrase and ceph-csi the per-volume DEK. A backend's own rotation would stay outside `VolumeKey`.
+Three things would not carry over. The field names differ, so the controller would write a per-backend format. ceph-csi volumes record no key ID, so the two guards that read recorded `kek-id`s (no new key while old data exists, and the mode change guard) would have nothing to count there; Trident records names, and the controller could put the generation into the name it writes. Rotation means something different in each: this proposal has none, a new generation is a new key, while Trident rotates the passphrase and ceph-csi the per-volume DEK. A backend's own rotation would stay outside `VolumeEncryptionKey`.
 
 ### Admission policy
 
@@ -220,13 +220,13 @@ The namespace controller, deleting a namespace, is exempt from the last two, bot
 
 One gap remains. In a tenant namespace without the ConfigMap, the policies would let the key controller write the two key names; only its own code keeps it from doing so.
 
-### Status: `VolumeKey`
+### Status: `VolumeEncryptionKey`
 
-The controller publishes status in its own object, `VolumeKey` named `default` in the tenant namespace. It is status only, like the status of a VolumeSnapshot: no spec, no write path for anyone but the controller, nothing secret in it. It carries `velero.io/exclude-from-backup: "true"`, so a restore never brings back a stale status. The package ships a ClusterRole labelled `rbac.cozystack.io/aggregate-to-tenant-view`, as cozystack-scheduler, migration-controller and backup-controller do, so the tenant reads it in its own namespace. The `Tenant` status cannot serve here: cozystack-api computes it, and the tenant does not see the `Tenant` in its parent's namespace.
+The controller publishes status in its own object, `VolumeEncryptionKey` (`volumeencryptionkeys.encryption.cozystack.io`) named `default` in the tenant namespace. It is not called a volume key because in LUKS that is the key that encrypts the data, and this object describes a KEK per namespace. It is status only, like the status of a VolumeSnapshot: no spec, no write path for anyone but the controller, nothing secret in it. It carries `velero.io/exclude-from-backup: "true"`, so a restore never brings back a stale status. The package ships a ClusterRole labelled `rbac.cozystack.io/aggregate-to-tenant-view`, as cozystack-scheduler, migration-controller and backup-controller do, so the tenant reads it in its own namespace. The `Tenant` status cannot serve here: cozystack-api computes it, and the tenant does not see the `Tenant` in its parent's namespace.
 
 ```yaml
 apiVersion: encryption.cozystack.io/v1alpha1
-kind: VolumeKey
+kind: VolumeEncryptionKey
 metadata:
   name: default
   namespace: tenant-acme
@@ -326,16 +326,16 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 ## User-facing changes
 
 - `Tenant` values gain `encryption.mode`, `encryption.state` and `encryption.keyGeneration`, set by the owner of the `Tenant`.
-- Tenants read `VolumeKey` `default` in their namespace.
+- Tenants read `VolumeEncryptionKey` `default` in their namespace.
 - New `cozystack-encryption-crd` and `cozystack-encryption` charts, enabled by the platform together with blockstor-csi; `cozystack-encryption` has a grace period setting, 7 days by default.
 - No application API changes. Tenants opt in by picking a tenant-key class; the console marks those classes by their label.
-- Tenant guide: the two modes; that lock and destroy of a platform key are requested from the provider, and that the external mode has neither; that a locked volume shows "secret not found" on the pod and the reason in `VolumeKey`; the grace period; the explicit new key; that deleting a parent tenant destroys the keys of all descendants, and locking a parent does not lock its children; that PVCs, PVs and snapshots under a destroyed key stay until their applications are deleted; tenant deletion as an immediate crypto-shred; the etcd retention rule; the event TTL.
+- Tenant guide: the two modes; that lock and destroy of a platform key are requested from the provider, and that the external mode has neither; that a locked volume shows "secret not found" on the pod and the reason in `VolumeEncryptionKey`; the grace period; the explicit new key; that deleting a parent tenant destroys the keys of all descendants, and locking a parent does not lock its children; that PVCs, PVs and snapshots under a destroyed key stay until their applications are deleted; tenant deletion as an immediate crypto-shred; the etcd retention rule; the event TTL.
 - Operator guide: locked keys block live migration during drains; a disk from a golden image costs its full size on every replica, and `fstrim` in the guest gives space back.
 
 | Component | Change |
 |---|---|
 | tenant chart | the `encryption` values and the `volume-encryption` ConfigMap |
-| `cozystack-encryption-crd` chart (new) | the `VolumeKey` CRD only |
+| `cozystack-encryption-crd` chart (new) | the `VolumeEncryptionKey` CRD only |
 | `cozystack-encryption` chart (new, depends on `cozystack-encryption-crd`; both in one new PackageSource) | the key controller, the tenant-view ClusterRole, the admission policies, the MutatingAdmissionPolicy for the Velero label, the grace period setting |
 | platform | enables the PackageSource only where the blockstor-csi backend is selected |
 | linstor package, blockstor-csi, cozystack-api, cozystack-controller | no change |
@@ -350,13 +350,13 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 ## Security
 
 - Platform mode: the platform generates and stores the key. Platform administrators, anyone with etcd access and anyone with an etcd backup can read it while it exists. Destroy is final once the etcd backup retention period has passed, and the operator guide requires that period to be documented.
-- The key controller can read the key: it moves the Secret by copying it. It generates the key anyway, so it is the one reader the design cannot avoid.
+- The key controller can read the key: it moves the Secret by copying it. It is not the only platform component that can. cozystack-controller can get, list and watch every resource in the cluster, Secrets included, and it can create, update and delete Secrets anywhere (`packages/system/cozystack-controller/templates/rbac.yaml`). The admission policies protect a platform key from deletion and replacement, by cozystack-controller as by anyone else other than the key controller; they do not protect it from being read by core, by platform administrators or from etcd.
 - The key controller can create and delete only the two key Secrets, only in tenant namespaces, and not where the ConfigMap says `external`. Where there is no ConfigMap, only its code keeps it out. Nobody else can create, update or delete them there, and nobody can update or delete a Secret the controller created, namespace deletion aside.
 - Tenants cannot write the `volume-encryption` ConfigMap, so they cannot change their own mode or state; it comes from the `Tenant` owner through the chart.
 - External mode with a raw key: the same exposure in etcd, and nothing in Cozystack reads it.
 - External mode with a KMS source: the platform can unwrap while the tenant grants access. Revocation stops it from fetching the key again but does not help against a KEK already taken; the backend proposal lists this and how to narrow the token.
 - Only the owner of the `Tenant`, the parent tenant or the provider, can change `encryption`. In the platform mode a tenant cannot lock or destroy its own key; those are the provider's decisions on the tenant's request. A tenant that needs the control itself uses the external mode with its own KMS.
-- `VolumeKey` carries no key material, only IDs, counts, PVC names and conditions, so tenant-view access to it is safe.
+- `VolumeEncryptionKey` carries no key material, only IDs, counts, PVC names and conditions, so tenant-view access to it is safe.
 - The grace period guards against a mistaken destroy; it also means a destroy is not immediate. A provider that needs an immediate shred deletes the tenant or uses a KMS key.
 
 ## Failure and edge cases
@@ -371,23 +371,23 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 | Destroy due with volumes open | the controller waits; `VolumesOpen` with the PVC names |
 | `Active` set during the grace period | the deletion time is dropped and the Secret is moved back |
 | `Active` after `KeyDestroyed`, `keyGeneration` not raised | no new key; pods wait; `NewKeyBlocked` while old volumes or snapshots exist |
-| `VolumeKey` deleted, or the namespace restored from Velero without the Secret | the controller rebuilds `VolumeKey` from the volume records and mints nothing while they hold a `kek-id`; `NewKeyBlocked` |
+| `VolumeEncryptionKey` deleted, or the namespace restored from Velero without the Secret | the controller rebuilds `VolumeEncryptionKey` from the volume records and mints nothing while they hold a `kek-id`; `NewKeyBlocked` |
 | Mode changed while a key exists | nothing changes; `ModeChangeBlocked` |
 | `Locked` or `Destroyed` in the external mode | nothing changes; `StateNotSupported` |
 | `mode: external` with no Secret | nothing is created; pods wait with a kubelet event |
 | No `volume-encryption` ConfigMap | the controller does nothing in that namespace; the platform key guard does not apply there |
-| External KMS token revoked | stage fails with `KmsAccessDenied`; `VolumeKey` shows it |
+| External KMS token revoked | stage fails with `KmsAccessDenied`; `VolumeEncryptionKey` shows it |
 
 ## Testing
 
 - Unit, key controller: Secret creation on the first PVC and only once; lock, unlock and destroy as moves, including a crash between the two steps; the grace period from the setting, cancel, and the wait for open volumes; every row of the key generation table; mode changes blocked in both directions; `StateNotSupported` in the external mode; nothing done without the ConfigMap; the backend's CRDs absent, with no key minted or deleted on an unknown count; every condition reason.
 - Admission policies: the controller cannot touch another Secret, or a key Secret outside the platform mode; nobody else can create, update or delete a platform key; a managed Secret stays protected after the mode is flipped; namespace deletion still works under both namespace controller identities; an absent ConfigMap blocks nobody's Secret writes, in tenant namespaces or in `kube-system`.
 - helm-unittest: the tenant chart renders the ConfigMap for every tenant, `tenant-root` included, and it matches the contract fixtures; `cozystack-encryption-crd` ships only the CRD; `cozystack-encryption` ships the controller, the policies and the aggregated ClusterRole and depends on it; the platform enables both only with blockstor-csi.
-- E2E: a tenant gets a key on its first tenant-key PVC and reads its `VolumeKey`; lock blocks a new pod and unlock lets it start; destroy cancelled within the grace period; destroy makes a restore unreadable; `Active` after destroy gives no key until the generation is raised; a deleted `VolumeKey` does not lead to a new key; `kubectl delete` of the key Secret is denied; tenant deletion removes the key; the same in `tenant-root`; an operator-written KMS-source Secret without the Velero label gets it where MutatingAdmissionPolicy is served, and opens volumes, and a revoked token shows as `KmsAccessDenied`.
+- E2E: a tenant gets a key on its first tenant-key PVC and reads its `VolumeEncryptionKey`; lock blocks a new pod and unlock lets it start; destroy cancelled within the grace period; destroy makes a restore unreadable; `Active` after destroy gives no key until the generation is raised; a deleted `VolumeEncryptionKey` does not lead to a new key; `kubectl delete` of the key Secret is denied; tenant deletion removes the key; the same in `tenant-root`; an operator-written KMS-source Secret without the Velero label gets it where MutatingAdmissionPolicy is served, and opens volumes, and a revoked token shows as `KmsAccessDenied`.
 
 ## Rollout
 
-1. The tenant chart ConfigMap; the `VolumeKey` CRD in `cozystack-encryption-crd`; then `cozystack-encryption` with the key controller, the admission policies and the grace period setting.
+1. The tenant chart ConfigMap; the `VolumeEncryptionKey` CRD in `cozystack-encryption-crd`; then `cozystack-encryption` with the key controller, the admission policies and the grace period setting.
 2. External mode, which needs nothing beyond leaving the Secret alone.
 3. Tenant and operator guides.
 4. After #82: `encryption.keyRef`.
@@ -395,7 +395,7 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 ## Open questions
 
 1. Platform restore without an etcd backup, for example a new cluster restored from Velero only. The key Secret is not in Velero backups, so platform keys are gone. Is that an accepted limit, or does someone hold an export, the operator or the tenant? If the tenant, it becomes part of platform DR, and that boundary has to be written down.
-2. Whether the console shows `VolumeKey`, and where.
+2. Whether the console shows `VolumeEncryptionKey`, and where.
 
 ## Alternatives considered
 
@@ -404,10 +404,11 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 | A write-only `core.cozystack.io` API, `encryptionkeys` with `set`, `lock`, `unlock`, a passphrase wrapping a platform-generated KEK (the earlier draft) | the tenant's bytes never touch the data, so the passphrase only adds steps. #74 leaves tenant-supplied secrets to #82, and #82 rejects a write-only aggregated API. It adds API kinds for one feature and puts Argon2id, AES-GCM and HKDF into cozystack-api |
 | Lock as a namespace label that the node plugin checks on stage (an earlier version of this proposal) | it kept the controller from reading the key and gave a clear stage error instead of "secret not found". But it put platform state into the driver, needed rules for a missing label (when it means `Active` and when it means refuse), and did not reach `tenant-root`, whose namespace the tenant chart does not render |
 | Key management in cozystack-controller, status in the `Tenant` | core would know storage keys, and the tenant does not see its `Tenant` in the parent's namespace |
-| Keep it in the linstor package, where blockstor-csi runs | nothing in the lifecycle, the API, the status or the policies depends on LINSTOR. A storage-agnostic tenant API would ship from a storage chart, and a second backend would mean moving `VolumeKey` and the policies under tenants that already have keys. Its own package costs one more PackageSource |
+| Keep it in the linstor package, where blockstor-csi runs | nothing in the lifecycle, the API, the status or the policies depends on LINSTOR. A storage-agnostic tenant API would ship from a storage chart, and a second backend would mean moving `VolumeEncryptionKey` and the policies under tenants that already have keys. Its own package costs one more PackageSource |
+| The key controller inside cozystack-controller, with status still in `VolumeEncryptionKey` | the admission policies let one ServiceAccount delete keys, and cozystack-controller's is shared by many reconcilers, so every one of them could shred a tenant |
 | Key controller inside blockstor-csi | the fork would carry Cozystack-specific code and drift from upstream linstor-csi |
 | A new key on the first PVC after destroy | old volumes and backups fail with `KeyMismatch`, and it looks like the old key came back |
-| The "no new key" guard kept in `VolumeKey` | a deleted or restored `VolumeKey` would let the next PVC mint a key; the volume records cannot be lost that way |
+| The "no new key" guard kept in `VolumeEncryptionKey` | a deleted or restored `VolumeEncryptionKey` would let the next PVC mint a key; the volume records cannot be lost that way |
 | Denying the key controller where the ConfigMap is absent (`parameterNotFoundAction: Deny`) | the API server resolves the parameter before `matchConditions`, so it would refuse every Secret write by anyone in every namespace without the ConfigMap |
 | A passphrase the tenant sets, stored by the platform | the platform stores what the tenant typed, so the tenant gains nothing it can rely on |
 | A per-tenant KMS as the only mode | every tenant would need a KMS; the platform mode covers tenants that only need separation and crypto-shred |
