@@ -90,7 +90,7 @@ volumeBindingMode: Immediate
 allowVolumeExpansion: true
 ```
 
-**2. Someone writes the key Secret into the namespace.** This proposal does not care who: an operator, External Secrets Operator through #82, or the key controller in the linstor package (the companion proposal). The local source holds the KEK itself, 32 random bytes that never change for the life of the key. The writer labels the Secret so namespace backups never carry it.
+**2. Someone writes the key Secret into the namespace.** This proposal does not care who: an operator, External Secrets Operator through #82, or the key controller in the `cozystack-encryption` package (the companion proposal). The local source holds the KEK itself, 32 random bytes that never change for the life of the key. The writer labels the Secret so namespace backups never carry it.
 
 ```yaml
 apiVersion: v1
@@ -229,7 +229,7 @@ Other parts rely on these items. Each lives where its reader lives, so the drive
 
 The contract comes with fixtures: valid and broken Secrets and classes. The driver's CI runs each fixture through stage and checks the result and the reason. Each writer's CI checks that what it renders matches a valid fixture. A change on one side fails that side's CI, not someone else's e2e.
 
-`velero.io/exclude-from-backup` protects the key only if every writer sets it. The driver cannot check it: kubelet hands it only the Secret's data, and reading labels would need `get` on Secrets from every node. In Cozystack, a MutatingAdmissionPolicy in the linstor package sets it instead: `velero.io/exclude-from-backup: "true"` on `default.encryption-key` and `default.disabled-encryption-key` on every create and update, whoever writes them. MutatingAdmissionPolicy is alpha in Kubernetes 1.32, beta and off by default in 1.34 and stable in 1.36; the chart renders the policy only where the API server serves `admissionregistration.k8s.io/v1`, or `v1beta1`. Where it is not served, and on plain Piraeus, the label stays the writer's duty. The key controller always sets it, so only keys written by someone else can miss it.
+`velero.io/exclude-from-backup` protects the key only if every writer sets it. The driver cannot check it: kubelet hands it only the Secret's data, and reading labels would need `get` on Secrets from every node. In Cozystack, a MutatingAdmissionPolicy in the `cozystack-encryption` package sets it instead: `velero.io/exclude-from-backup: "true"` on `default.encryption-key` and `default.disabled-encryption-key` on every create and update, whoever writes them. MutatingAdmissionPolicy is alpha in Kubernetes 1.32, beta and off by default in 1.34 and stable in 1.36; the package renders the policy only where the API server serves `admissionregistration.k8s.io/v1`, or `v1beta1`. Where it is not served, and on plain Piraeus, the label stays the writer's duty. The key controller always sets it, so only keys written by someone else can miss it.
 
 ### Links to other parts
 
@@ -249,7 +249,8 @@ Cozystack is moving towards parts that are released separately (#106). Three lin
 
 | Component | Change |
 |---|---|
-| linstor package | ships blockstor-csi and its patched external-provisioner instead of linstor-csi; a writable `/run/cryptsetup`; driver RBAC adds `get` on PVCs, StorageClasses, `volumeclonesources`, DataUploads and DataDownloads, and `watch` on VolumeSnapshots; the MutatingAdmissionPolicy for the Velero label on key Secrets |
+| linstor package (`packages/system/linstor`, the chart for Cozystack block storage whichever backend is selected) | ships blockstor-csi and its patched external-provisioner instead of linstor-csi; a writable `/run/cryptsetup`; driver RBAC adds `get` on PVCs, StorageClasses, `volumeclonesources`, DataUploads and DataDownloads, and `watch` on VolumeSnapshots |
+| `cozystack-encryption` package | the MutatingAdmissionPolicy for the Velero label on key Secrets, next to the key controller of the companion proposal |
 | lineage-controller-webhook | the DataVolume webhook |
 | VM backup side (the Velero driver of backupstrategy-controller, or the VM-side component) | writes `backupPVC` from the class annotation |
 | cozystack-controller, cozystack-api | no change |
@@ -307,7 +308,7 @@ What it does not promise:
 - Unit: the LUKS state machine against a fake cryptsetup and blkid, source selection, the transit call against a fake KMS (403, timeout, token refresh), class validation and every reason, the data-mover refusal, the allowlist, including an empty one, and redirect handling, the header token left alone while another node holds the volume, every CDI and Velero resolution mismatch, the webhook.
 - Contract: the fixtures run through the driver, and each writer checks its output against them in its own CI.
 - Version pins: CDI and Velero resolution tests against the versions Cozystack ships.
-- helm-unittest: the linstor package, the webhook configuration, the Velero mapping, the label policy rendered only where its API is served.
+- helm-unittest: the linstor package, the webhook configuration, the Velero mapping; in the `cozystack-encryption` package, the label policy rendered only where its API is served.
 - E2E on the blockstor lane: two namespaces with keys; ciphertext on DRBD and every replica; a class without DRBD; reboot, restart, resync and diskless attach without a key; a withheld Secret; same-key restore and clone; CDI copies from a golden image and across namespaces; a snapshot restore across keys rejected; Velero backup and restore with no key Secret in the backup; live migration; the KMS source against OpenBao, including a revoked token; a Velero backup without the mapping failing.
 - Pending: a fio comparison against the plain class, and a stage storm on one node, both for the local and the KMS source. For the KMS source a storm is one transit call per volume, each with a 10-second timeout.
 
