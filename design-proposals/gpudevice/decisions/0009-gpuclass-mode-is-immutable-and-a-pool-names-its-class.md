@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#pullrequestreview-5616164700)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#4998`](https://github.com/cozystack/cozystack/pull/4998) (the fields that cannot change), [`cozystack/cozystack#5030`](https://github.com/cozystack/cozystack/pull/5030) (a pool's class entry, and the mode read from the class at admission); `className` in `claimSelector`: not yet
 
 ## Context
 

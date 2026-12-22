@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#4998`](https://github.com/cozystack/cozystack/pull/4998) (the `license` field), [`cozystack/cozystack#5013`](https://github.com/cozystack/cozystack/pull/5013) (the copies in entitled namespaces), [`cozystack/cozystack#5030`](https://github.com/cozystack/cozystack/pull/5030) and [`cozystack/cozystack#5768`](https://github.com/cozystack/cozystack/pull/5768) (the license volume on the VMI)
 
 ## Context
 

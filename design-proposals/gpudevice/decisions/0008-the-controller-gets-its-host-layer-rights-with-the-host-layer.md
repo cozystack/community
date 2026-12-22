@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99)
-- **Implemented in:** [`cozystack/cozystack#5013`](https://github.com/cozystack/cozystack/pull/5013) (the VMI deletion right only)
+- **Implemented in:** [`cozystack/cozystack#5628`](https://github.com/cozystack/cozystack/pull/5628) (the device plugin restart by the node agent, under its policy), [`cozystack/cozystack#5632`](https://github.com/cozystack/cozystack/pull/5632) (the node-label right and its policy, with the host layer); the VMI deletion right: not yet
 
 ## Context
 

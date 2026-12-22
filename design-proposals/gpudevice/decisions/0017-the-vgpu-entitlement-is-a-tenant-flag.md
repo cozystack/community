@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei, @kvaps`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#pullrequestreview-5653244822)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#5008`](https://github.com/cozystack/cozystack/pull/5008) (the Tenant flag and the namespace label), [`cozystack/cozystack#5030`](https://github.com/cozystack/cozystack/pull/5030) (the refusal at VMI admission); the refusal of a vGPU `GPUClaim` order in step 2: not yet
 
 ## Context
 

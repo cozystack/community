@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#issuecomment-6445311702)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#4998`](https://github.com/cozystack/cozystack/pull/4998) (`GPUClass` in `cozystack.io/v1alpha1`), [`cozystack/cozystack#5008`](https://github.com/cozystack/cozystack/pull/5008) (the budget keys and the vGPU entitlement label), [`cozystack/cozystack#5030`](https://github.com/cozystack/cozystack/pull/5030) (the `cozystack.io/gpu-reference` label); `GPUClaim`, its finalizer and the scheduling gate: not yet
 
 ## Context
 

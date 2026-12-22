@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#160`](https://github.com/cozystack/community/pull/160)
-- **Implemented in:** [`cozystack/ansible-cozystack#95`](https://github.com/cozystack/ansible-cozystack/pull/95) (the per-GPU `vfio-pci` binding on the host), [`cozystack/cozystack#5628`](https://github.com/cozystack/cozystack/pull/5628) (profiles written only into VFs, GPUs without VFs left alone), [`cozystack/cozystack#5632`](https://github.com/cozystack/cozystack/pull/5632) (the workload label from the profiles a node is given), [`cozystack/cozystack#5637`](https://github.com/cozystack/cozystack/pull/5637) (a layout that names only profiles and turns off the GPU Operator's per-node operands)
+- **Implemented in:** [`cozystack/cozystack#5627`](https://github.com/cozystack/cozystack/pull/5627) (one device plugin serving a node's whole GPUs and its VFs), [`cozystack/cozystack#5628`](https://github.com/cozystack/cozystack/pull/5628) (profiles written only into VFs, GPUs without VFs left alone), [`cozystack/cozystack#5632`](https://github.com/cozystack/cozystack/pull/5632) (the workload label from the profiles a node is given), [`cozystack/cozystack#5637`](https://github.com/cozystack/cozystack/pull/5637) (a layout that names only profiles and turns off the GPU Operator's per-node operands); the per-GPU `vfio-pci` binding on the host: not yet ([`cozystack/ansible-cozystack#95`](https://github.com/cozystack/ansible-cozystack/pull/95), open)
 
 ## Context
 

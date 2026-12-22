@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#issuecomment-6445311702)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#5013`](https://github.com/cozystack/cozystack/pull/5013) (`free` and `maxFreePerNode` from node allocatable), [`cozystack/cozystack#5030`](https://github.com/cozystack/cozystack/pull/5030) (the GPU resource names), [`cozystack/cozystack#5628`](https://github.com/cozystack/cozystack/pull/5628) (the node agent's profiles and plugin restart); lost capacity in step 2: not yet
 
 ## Context
 
