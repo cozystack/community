@@ -27,7 +27,7 @@ The first shape proposed for this added `spec.endpoint.network` and `spec.endpoi
 ## Consequences
 
 - A VM's addresses are attached one claim at a time, so several attachments on one VM each bind a different address without contending.
-- The binding no longer waits for a launcher pod: a claim holds its address without one.
+- Once a VM has started for the first time, the binding no longer waits for a launcher pod: cozyplane pins a claim's address at its first bind, and the claim holds it without a pod from then on.
 - A claim the VM chart did not label cannot be attached. Charts that render PortClaims for secondary interfaces or further addresses must set the lineage labels on them.
 - The lineage-label check is a consistency check. Where tenants may write PortClaims they may also label them, so what a tenant may attach is bounded by what the tenant may claim.
 - A public address on a secondary interface still needs cozyplane to route that interface to the internet and the guest to route replies out of it. The attachment does not arrange either.

@@ -228,7 +228,7 @@ spec:
     method: WholeIP
 ```
 
-The controller reads the claim's `spec.vpcRef` and the address in its `status` of the family the `IPAddressClaim` holds, and owns a `FloatingIP` on it exactly as on the Service path: the same spec, the same `Provisioned` rule, the same refusals for a `Dual` claim and a VPC of another namespace. No Service and no pod are read. A claim keeps its address without a pod, so an attachment created before the VM starts is bound at once, and a stopped VM keeps its binding with no special case. `portClaimRef` is mutable like `serviceName`; changing it, or switching between the two members, re-points the FloatingIP and keeps the public address.
+The controller reads the claim's `spec.vpcRef` and the address in its `status` of the family the `IPAddressClaim` holds, and owns a `FloatingIP` on it exactly as on the Service path: the same spec, the same `Provisioned` rule, the same refusals for a `Dual` claim and a VPC of another namespace. No Service and no pod are read. cozyplane pins a claim's address when a pod first binds it, so an attachment to a VM that has never started reports `WaitingForVPCAddress` until its first start. From then on the claim keeps the address without a pod: a stopped VM keeps its binding with no special case, and an attachment created while it is stopped is bound at once. A claim that holds no address of the wanted family has its FloatingIP withdrawn, so a claim deleted and recreated under the same name does not leave the public address bound to an address the VPC may hand to another VM. `portClaimRef` is mutable like `serviceName`; changing it, or switching between the two members, re-points the FloatingIP and keeps the public address.
 
 Admission requires `method: WholeIP` with `portClaimRef`: a FloatingIP binds every port. Chosen ports of a VPC VM stay on the Service path without `method`.
 
@@ -243,7 +243,7 @@ Admission requires `method: WholeIP` with `portClaimRef`: a FloatingIP binds eve
 | The claim is on the default network: a FloatingIP binds an address inside a VPC | `PortClaimNotInVPC` |
 | The claim has no address yet, or none of the public address's family | `WaitingForVPCAddress` |
 
-A public address bound to a secondary interface is reachable only when the guest routes replies out of that interface, and cozyplane applies a pod's route-table annotation to its primary interface alone. The attachment binds what the claim names; routing for a secondary interface is cozyplane's and the guest's to provide.
+A public address bound to a secondary interface is reachable only when the VPC's default RouteTable routes to `internet` and the guest routes replies out of that interface: cozyplane applies a pod's route-table annotation to its primary interface alone. cozyplane reports such a FloatingIP `Ready` either way, so the attachment reports `Attached` for an address that may not answer. The attachment binds what the claim names; routing for a secondary interface is cozyplane's and the guest's to provide.
 
 ### Lifecycle and garbage collection
 
