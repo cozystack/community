@@ -217,11 +217,11 @@ The package also ships ValidatingAdmissionPolicies. Three of them take the `volu
 |---|---|---|---|
 | Controller names | the key controller's ServiceAccount, on any Secret | only the two key names, only in tenant namespaces | applies, no parameter |
 | Controller scope | the key controller's ServiceAccount, on any Secret | only where the ConfigMap says `platform` | allowed |
-| Platform key guard | anyone else, on the two key names | create, delete and any update that changes `data`, `type` or the labels denied where the ConfigMap says `platform` | allowed |
-| Managed Secret guard | any Secret labelled `app.kubernetes.io/managed-by: cozystack-key-controller` | only the key controller may create or delete it; nobody changes its `data`, `type` or labels | applies, no parameter |
-| Velero label | anyone, on the two key names in tenant namespaces | create, and any update that changes `data`, `type` or the labels, refused without `velero.io/exclude-from-backup: "true"` | applies, no parameter |
+| Platform key guard | anyone else, on the two key names | create, delete and any update that changes the Secret denied where the ConfigMap says `platform` | allowed |
+| Managed Secret guard | any Secret labelled `app.kubernetes.io/managed-by: cozystack-key-controller` | only the key controller may create or delete it; nobody changes it | applies, no parameter |
+| Velero label | anyone, on the two key names in tenant namespaces | create, and any update that changes the Secret, refused without `velero.io/exclude-from-backup: "true"` | applies, no parameter |
 
-Every guard admits an update that leaves `data`, `type` and the labels as they were. Re-encrypting etcd under a new encryption-at-rest key rewrites every Secret unchanged, through `kubectl replace` or the storage version migrator's empty apply; refusing it would leave the key Secrets under the old etcd key, unreadable once that key is removed. A changed `kek` or a removed label is still refused.
+Every guard admits an update that changes nothing: `data`, `type`, labels, annotations, owner references and finalizers stay as they were. The last three count because each can get the key deleted, held or copied. Re-encrypting etcd under a new encryption-at-rest key rewrites every Secret unchanged, through `kubectl replace` or the storage version migrator's empty apply; refusing it would leave the key Secrets under the old etcd key, unreadable once that key is removed. A changed `kek` or a removed label is still refused.
 
 The namespace controller, deleting a namespace, is exempt from the platform key guard and the managed Secret guard, both as `system:serviceaccount:kube-system:namespace-controller` and as `system:kube-controller-manager`, which it runs as without `--use-service-account-credentials`. The managed Secret guard reads the label from the existing object, so it still holds after the ConfigMap's mode was flipped to `external` while a platform key exists: ESO cannot adopt or overwrite the key, and a `kubectl delete secret` cannot shred a tenant past its grace period.
 
