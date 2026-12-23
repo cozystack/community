@@ -300,21 +300,31 @@ pod labels in their namespace either.
 
 Two things are not labelled by the chart change alone.
 
-**Worker pools roll once.** A label in the machine template changes the
-template, so its name hash changes and every worker pool of every tenant
-cluster rolls once, with the pool's own strategy: one extra worker at a time
-(`maxSurge: 1`), and by default no worker removed before its replacement is
-ready (`maxUnavailable: 0`). Pools with passed-through GPUs default to 1 and
-lose one worker at a time, and a tenant can set `maxUnavailable` on any pool of
-`kubernetes-nodes`. With 0, the roll needs room for one extra VM: a pool whose
-tenant is at its quota, or a cluster without the capacity, stalls with the new
-Machine Pending until room is made or `maxUnavailable` is set to 1. The old
-workers keep running meanwhile, so the cluster loses nothing, but that pool
-does not match the grant until it has rolled. The upgrade notes of the release
-that brings the label say all of this. If that release already rolls workers (a Talos or Kubernetes version
-bump), the label rides along at no extra cost. Until a pool has rolled, its old
-workers do not match the grant: cross-tenant traffic that lands on them is
-dropped, as it is today.
+**Existing worker pools are not rolled.** Since cozystack/cozystack#5500, an
+existing pool keeps the machine template it runs on: the chart renders new
+templates only when a value they are rendered from changes, when the pool
+moves to another class, or when its `templateRevision` changes
+(`kubernetes-nodes.templateState` in
+`packages/apps/kubernetes-nodes/templates/_helpers.tpl`). A change of the
+chart's own template text, such as this label, does not count, and neither
+does a new Talos default. So the label reaches:
+
+- every pool created after the upgrade, at once;
+- an existing pool the next time its templates are rendered for one of the
+  reasons above;
+- sooner, when the tenant sets a new `templateRevision` on the pool, which
+  rolls it with its own strategy (`maxSurge: 1`, `maxUnavailable` 0 by
+  default, 1 for GPU pools, or the tenant's value). With 0, the roll needs room
+  for one extra VM, and a tenant at its quota stalls with the new Machine
+  Pending until room is made.
+
+The platform does not force the roll. Until a pool carries the label, its
+workers do not match the grant, so a tenant cluster that exists today stays
+unreachable from other tenants, as it is now. The tenant is told why: when the
+addresses of a Service's EndpointSlices include workers that do not carry the
+backends label, the reconciler puts a Warning Event on the infra Service,
+which tenants can read in their namespace, naming the pools to refresh with a
+new `templateRevision`. The upgrade notes say the same.
 
 **Infra Services created before the CCM reloads its config.** The CCM reads
 `infraLabels` only at startup (`kubevirtCloudProviderFactory` in
@@ -438,7 +448,7 @@ administrator:
 |---|---|---|---|
 | `networking.crossTenantLoadBalancer.enabled` | bool, `false` | `cozystackController.crossTenantLoadBalancer.enabled` on the cozystack-controller component, from `packages/core/platform/templates/bundles/system.yaml` | runs the reconciler |
 | `networking.crossTenantLoadBalancer.maxEntries` | int, `4096` | `cozystackController.crossTenantLoadBalancer.maxEntries` | global budget (Security) |
-| `networking.crossTenantLoadBalancer.maxEntriesPerNamespace` | int, `512` | `cozystackController.crossTenantLoadBalancer.maxEntriesPerNamespace` | budget per namespace (Security) |
+| `networking.crossTenantLoadBalancer.maxEntriesPerTenant` | int, `512` | `cozystackController.crossTenantLoadBalancer.maxEntriesPerTenant` | budget per top-level tenant (Security) |
 
 No application reads them, and no tenant can set them. With the switch off, the
 controller does not render policies, but at startup it still deletes every
@@ -450,8 +460,11 @@ controller, so turning the feature off withdraws every grant.
 - Tenants: the public IP of an opted-in Service becomes reachable from every
   tenant. The backend sees the client pod's IP, not a public one.
 - Admins: one switch and two budget values. No new CRD or API.
-- Tenants with a Kubernetes cluster: every worker pool rolls once on the
-  upgrade that brings the label (Getting the labels onto existing objects).
+- Tenants with a Kubernetes cluster: a cluster that exists before the upgrade
+  becomes reachable from other tenants pool by pool, as each pool gets new
+  templates; a new `templateRevision` does it at once, with a roll (Getting
+  the labels onto existing objects). A Warning Event on the infra Service says
+  which pools lack the label.
 - Application authors, third-party catalogs included: set
   `networking.cozystack.io/cross-tenant: "true"` on the Services an
   application publishes. Nothing else declares ports.
@@ -462,9 +475,9 @@ controller, so turning the feature off withdraws every grant.
 - Default behavior unchanged until the switch is turned on. The labels,
   including those the Kubernetes chart's hook adds to existing infra Services,
   grant nothing on their own.
-- The worker label rolls every worker pool once (Getting the labels onto
-  existing objects). The roll happens on the application's upgrade, whatever
-  the switch.
+- The upgrade rolls no worker. Existing pools get the worker label with their
+  next templates, or when the tenant sets a new `templateRevision`; until
+  then their clusters stay unreachable from other tenants, as today.
 - Turning the switch on renders one policy per qualifying Service; turning it
   off deletes them at the controller's restart. Removing the label from one
   Service withdraws its grant alone.
@@ -517,27 +530,57 @@ controller, so turning the feature off withdraws every grant.
 
   | Bound | Default |
   |---|---|
-  | entries per namespace (`maxEntriesPerNamespace`) | 512 |
+  | entries per top-level tenant, its sub-tenants included (`maxEntriesPerTenant`) | 512 |
   | entries in all (`maxEntries`) | 4096 |
   | entries a tenant pod has without this proposal, measured on the lab | about 70 |
-  | largest total the budget allows | about 4166 |
+  | largest total from these policies | 4096, plus what appears between two reconciles |
   | policy map size (`bpf-policy-map-max`) | 16384 |
 
-  The reconciler counts, for each Service, the ports of its EndpointSlices
-  times its backends: the endpoints of the slices for a Service with a
-  selector, the pods carrying the backends label for a selectorless one. This
-  is an upper bound of the entries Cilium adds, since two backends can share
-  an identity. Services are admitted oldest first (creation time, then
-  namespace and name), so a newer Service never takes the grant of an older
-  one. A Service that does not fit gets no policy and a Warning Event naming
-  the limit. A tenant that creates sub-tenants gets a share per namespace, so
-  it can take more of the global budget; that only delays other tenants'
-  grants, and the global value still bounds every map. Before raising the
-  defaults, an operator checks the fullest maps with
-  `cilium_bpf_map_pressure`.
+  **What is counted.** Cilium adds one entry per identity and port, and an
+  identity outlives its pod: the operator deletes an unused one only after the
+  heartbeat timeout (30 minutes) and its next GC run (`operator/identitygc` at
+  v1.20.2), and it stays in every map that selects it until then. A worker
+  gets a new identity at each boot, since KubeVirt puts the VMI UID on the pod
+  as `kubevirt.io/created-by` (checked on the lab), and tenants can restart
+  their VMs. Counting pods would miss those. The reconciler therefore counts,
+  for each Service, the `CiliumIdentity` objects that match its policy's
+  selector (the platform runs Cilium with `identity-allocation-mode=crd`, so
+  these objects are what the maps hold), times the ports of its
+  EndpointSlices. It watches `CiliumIdentity`, so a new identity is counted
+  within one reconcile.
+
+  **Admission and growth.** A grant reserves twice its count when it is
+  admitted. The other half is the room an ordinary pool roll needs: with
+  `maxSurge: 1` every worker is replaced once, and the old identities stay
+  counted until they are collected, which doubles the count for up to the GC
+  window. The budget applies only to new grants and to growth:
+
+  - A new grant is admitted when its reservation fits what the top-level
+    tenant and the platform have left. Otherwise it gets no policy and a
+    Warning Event naming the limit, and is tried again when room frees up.
+  - A grant whose count grows past its reservation takes more of what is left,
+    up to twice the new count. If nothing is left, that grant is withdrawn and
+    its Service gets a Warning Event; it comes back as a new grant once its
+    identities are collected.
+  - An existing grant is never withdrawn because another one grew, so a
+    Service never loses its open connections to another Service's growth.
+
+  So a tenant that restarts its workers in a loop can only withdraw its own
+  grant. Between the moment an identity appears and the reconcile that
+  withdraws the grant, the maps hold that identity's entries too; one
+  reconcile is seconds, against minutes for a VM boot.
+
+  **Per top-level tenant.** The share is counted per top-level tenant, its
+  sub-tenants included, read from the `tenant.cozystack.io/tenant-<name>`
+  ancestor labels that every tenant namespace carries. A tenant cannot raise
+  its share by creating sub-tenants. A grant does not expire, so a tenant can
+  keep its share as long as it publishes those Services; the global value
+  bounds what all of them hold together. Before raising the defaults, an
+  operator checks the fullest maps with `cilium_bpf_map_pressure`.
 - New RBAC for cozystack-controller: manage
   `ciliumclusterwidenetworkpolicies`, whatever the switch, since it also
-  deletes them when the switch is off, and read Services and EndpointSlices.
+  deletes them when the switch is off; read Services, EndpointSlices,
+  Namespaces and `ciliumidentities`; create Events.
 
 ## Failure and edge cases
 
@@ -548,8 +591,15 @@ controller, so turning the feature off withdraws every grant.
   restart sweeps leftovers.
 - cozystack-controller down → existing grants keep working; a new Service is
   not reachable across tenants until it is back.
-- Budget reached → the Service gets no policy and a Warning Event; it stays
-  reachable from the Internet and not from other tenants, as today.
+- Budget reached by a new grant → the Service gets no policy and a Warning
+  Event; it stays reachable from the Internet and not from other tenants, as
+  today, and is admitted when room frees up.
+- A grant outgrows its reservation with nothing left (workers restarted in a
+  loop, a roll larger than one surge) → that grant alone is withdrawn, with a
+  Warning Event, and comes back once its old identities are collected.
+- Existing pool without the worker label → its workers are not granted; a
+  Warning Event on the infra Service names the pool (Getting the labels onto
+  existing objects).
 - cozyplane networking variant → Cilium policies are applied but not enforced
   there, so the policies change nothing, as for every other Cilium policy of
   the platform.
@@ -567,9 +617,13 @@ controller, so turning the feature off withdraws every grant.
     change to `ClusterIP` included, and leftovers are swept on startup.
   - With the switch off, startup deletes every labelled policy and renders
     none.
-  - Budget: Services past the namespace or global limit get no policy and an
-    Event; an older Service keeps its grant when a newer one is refused; the
-    count uses workers times ports for a selectorless Service.
+  - Budget, on `CiliumIdentity` objects built in the test: the count is
+    matching identities times ports, stale identities included; a new grant
+    reserves twice its count and is refused past the tenant or global limit;
+    a grant that outgrows its reservation with nothing left is withdrawn,
+    and no other grant is; sub-tenants share their top-level tenant's limit.
+  - A Warning Event when an EndpointSlice address belongs to a worker pod
+    without the backends label.
 - Endpoint attachments: a unit test of the attachment controller that the
   rendered Service carries the label without `method` and not with it.
 - In each application's own e2e, where it lives: published, every published
@@ -597,7 +651,8 @@ controller, so turning the feature off withdraws every grant.
 1. The reconciler, with the switch off.
 2. The labels, application by application, each with its e2e. For tenant
    clusters: `infraLabels`, the CCM checksum and the labelling hook, and the
-   worker label, in a release whose upgrade notes announce the pool roll.
+   worker label; the upgrade notes say that existing pools need new templates
+   (a new `templateRevision`) to be reachable from other tenants.
 3. The switch, per environment. rabbitmq follows once its route is verified.
 
 ## Open questions
