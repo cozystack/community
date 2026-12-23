@@ -12,7 +12,7 @@ A tenant gets its own volume encryption key the first time it uses a tenant-key 
 
 ## Scope and related proposals
 
-- [Per-volume encryption with namespace-scoped keys](../tenant-volume-encryption/README.md) (merged) is the backend: the driver, the key Secret format with its local and KMS sources. The driver knows nothing about lock and destroy; it opens a volume when kubelet hands it a key.
+- [Per-volume encryption with namespace-scoped keys](../tenant-volume-encryption/README.md) (merged in #155, with follow-ups in #179) is the backend: the driver, the key Secret format with its local and KMS sources. The driver knows nothing about lock and destroy; it opens a volume when kubelet hands it a key, as [decision 0001](../tenant-volume-encryption/decisions/0001-lock-is-the-absence-of-the-key-secret.md) records.
 - [Tenant-supplied secrets by reference](https://github.com/cozystack/community/pull/82) is how a tenant will bring its own key Secret; see Compatibility with #82.
 - [User secrets API](../user-secrets-api/README.md) owns platform-generated credentials and has no write path for tenant secrets. The platform key here is written by a controller, not taken from the tenant through an API.
 - Out of scope: keys the platform never stores in any form, several keys per tenant.
@@ -157,7 +157,7 @@ Each tenant's state is its own. Locking a parent does not lock its children. Del
 
 The controller puts the key generation into the `kek-id`s it mints, for example `g2-` followed by random characters. Each volume records the `kek-id` it was formatted with, and snapshots carry it, in the volume records the driver keeps in LINSTOR. The controller reads those records through its backend driver, so it knows which keys still have data and of which generation, without relying on `VolumeEncryptionKey`. The Secret contract reserves the `g<N>-` prefix for the controller: a writer in the external mode must not use it, or the mode change guard would take its volumes for platform ones.
 
-A volume restored by a data mover records no `kek-id` with the local source: the `kek-id` lives in the backend's records, the data mover copies only block content, and the local source writes nothing about the key into the LUKS2 header. Velero also creates the tenant's claim before the restore volume, so for a while the controller sees a claim and no volume record at all. Both cases block a new key, since the data that is coming belongs to the old one. A volume that no node has opened yet holds no data and does not block, so the first PVC of a new tenant still gets its key.
+A volume restored by a data mover records no `kek-id` with the local source: the `kek-id` lives in the backend's records (the `Aux/tenant-key.blockstor.org/*` properties in LINSTOR), the data mover copies only block content, and the local source writes no `blockstor-kek` token into the LUKS2 header. Velero also creates the tenant's claim before the restore volume, so for a while the controller sees a claim and no volume record at all. Both cases block a new key, since the data that is coming belongs to the old one. A volume that no node has opened yet holds no data and does not block, so the first PVC of a new tenant still gets its key.
 
 | Volumes or snapshots recording a `kek-id` | Requested `keyGeneration` | Controller |
 |---|---|---|
@@ -326,7 +326,7 @@ When #82 lands, only an optional `encryption.keyRef` is added, shaped like #82's
 | Tenant restore through RestoreJob, same namespace | works |
 | Platform DR from an etcd backup | the key Secret comes back with etcd, in whichever of the two names it had; no export needed |
 | Platform restore from Velero only | platform keys are gone. With the local source the restored volumes record no `kek-id`; the controller sees the restored claims and reports `NewKeyBlocked` instead of minting a key, and the volumes open once the old key is put back. Open question 1 |
-| KMS-source key, restore anywhere | the wrapped KEK travels in the LUKS2 header, so it opens wherever the tenant's KMS is reachable |
+| KMS-source key, restore anywhere | the wrapped KEK travels in the `blockstor-kek` LUKS2 token, so it opens wherever the tenant's KMS is reachable |
 | Moving a tenant to another cluster | a migration, out of scope |
 | Tenant deleted | the namespace and the key Secret go at once, and so do those of all descendants; everything under those keys is unreadable, with no grace period. A key in the tenant's KMS is not touched |
 
