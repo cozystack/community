@@ -13,13 +13,13 @@ Every public cloud supports multi-homed VMs: OCI secondary VNICs, AWS secondary 
 
 ## Scope and related proposals
 
-- [`ip-address-claims`](../ip-address-claims/README.md) and [`endpoint-attachments`](../endpoint-attachments/README.md): the public-address side. This proposal adds one field to EndpointAttachment (§4) and otherwise reuses them.
+- [`ip-address-claims`](../ip-address-claims/README.md) and [`endpoint-attachments`](../endpoint-attachments/README.md): the public-address side, reused unchanged. An attachment selects one of a VM's addresses by naming its `PortClaim` in `spec.endpoint.portClaimRef`, which the endpoint-attachments proposal defines and reasons about in its decision 0001 ([cozystack/community#180](https://github.com/cozystack/community/pull/180)). This proposal supplies the claims (§3, §4) and adds no field to `EndpointAttachment`.
 - cozyplane feature request: [lllamnyp/cozyplane#82](https://github.com/lllamnyp/cozyplane/issues/82).
 - Implementation:
   - cozyplane: secondary interfaces in further VPCs [lllamnyp/cozyplane#98](https://github.com/lllamnyp/cozyplane/pull/98); further addresses on an interface as child PortClaims [lllamnyp/cozyplane#99](https://github.com/lllamnyp/cozyplane/pull/99); delivery to default-network VMs that name their own MAC [lllamnyp/cozyplane#103](https://github.com/lllamnyp/cozyplane/pull/103).
-  - Cozystack: `primaryNetwork` and secondary interfaces [cozystack/cozystack#5747](https://github.com/cozystack/cozystack/pull/5747); further addresses and `EndpointAttachment.spec.endpoint.address` [cozystack/cozystack#5750](https://github.com/cozystack/cozystack/pull/5750).
+  - Cozystack: `primaryNetwork` and secondary interfaces [cozystack/cozystack#5747](https://github.com/cozystack/cozystack/pull/5747); further addresses [cozystack/cozystack#5750](https://github.com/cozystack/cozystack/pull/5750); the PortClaim reference of `EndpointAttachment` [cozystack/cozystack#5818](https://github.com/cozystack/cozystack/pull/5818).
 - Superseded: the Multus-based approach of [cozystack/cozystack#5507](https://github.com/cozystack/cozystack/pull/5507) and [lllamnyp/cozyplane#83](https://github.com/lllamnyp/cozyplane/pull/83), which an earlier revision of this proposal described.
-- A public address on a secondary interface (`EndpointAttachment.spec.endpoint.network`, [cozystack/cozystack#5533](https://github.com/cozystack/cozystack/pull/5533)) is a separate change. cozyplane#98 does not target a floating IP at a secondary interface yet.
+- A public address on a secondary interface is not arranged or validated by this proposal, and nothing refuses it either; §4 says what it depends on. The `endpoint.network` field of [cozystack/cozystack#5533](https://github.com/cozystack/cozystack/pull/5533) and the `endpoint.address` field an earlier revision of this proposal described are replaced by the PortClaim reference.
 - External (provider) networks, an existing VLAN where a migrated VM keeps its address and its gateway, are sketched in §6 and get their own proposal.
 - Deferred: several interfaces into one VPC; source/destination-check exemptions for routing appliances (cozyplane's authorized-forwarder work, lllamnyp/cozyplane#6).
 
@@ -52,7 +52,7 @@ KubeVirt describes a VM's second NIC only as a `multus` network, `spec.template.
 ### Non-goals
 
 - Two interfaces in the same VPC.
-- A public address on a secondary interface (cozystack#5533).
+- Making a public address on a secondary interface answer: its routing is left to the VPC's default RouteTable and to the guest (§4).
 - Routing exemptions (source/destination check) for appliance VMs.
 - Migrating existing VMs to the new values shape (see Upgrade).
 
@@ -119,7 +119,7 @@ The guest configures secondary interfaces over DHCP from virt-launcher, as with 
 
 ### 3. PortClaims: naming and lookup
 
-Every interface has a `PortClaim` that pins its address and MAC. The pod interface's claim keeps the VM's name. A secondary interface's claim is named `<vm>-<sha256("<vm>/<network>")[:10]>`. A fixed-length hash cannot collide with another VM's name the way `<vm>-<network>` could (VM `a` on network `b-c` against VM `a-b` on network `c`), and it stays within name limits.
+Every interface has a `PortClaim` that pins its address and MAC. Every claim the chart renders carries the three lineage labels of its VM (`apps.cozystack.io/application.group`, `.kind` and `.name`): the lineage webhook does not label this kind, and an `EndpointAttachment` binds a claim only to the application those labels name. The pod interface's claim keeps the VM's name. A secondary interface's claim is named `<vm>-<sha256("<vm>/<network>")[:10]>`. A fixed-length hash cannot collide with another VM's name the way `<vm>-<network>` could (VM `a` on network `b-c` against VM `a-b` on network `c`), and it stays within name limits.
 
 The chart does not find existing claims by name. It looks them up by `spec.vpcRef` and the `app.kubernetes.io/instance` label of the release, skipping the pod interface's claim and claims that have a parent. A claim that already exists keeps its name, so claims created under an earlier naming are adopted, and an address once allocated is rendered back into the claim.
 
@@ -140,7 +140,11 @@ primaryNetwork:
 
 Each entry renders a child `PortClaim` with `parentRef` on the interface's claim, the label `vm-instance.cozystack.io/address: <name>`, and `ip` when one is requested. Its name is `<vm>-<sha256("<vm>/<network>/<address>")[:10]>`.
 
-`EndpointAttachment` gains an optional `spec.endpoint.address`, naming one of the VM's further addresses on `primaryNetwork`. The controller then targets that address instead of the interface's own one. It finds the claim by the address label and checks that its `parentRef` is the claim named in the pod's `sdn.cozystack.io/port-claim`. Empty means the interface's own address, so existing attachments keep their meaning. Several attachments may target one VM, and each renders its own `FloatingIP`.
+A public address is attached to one address of the VM by naming that address's claim. `EndpointAttachment.spec.endpoint.portClaimRef` is defined in the [endpoint-attachments proposal](../endpoint-attachments/README.md); what this proposal adds is the set of claims a VM has to name. The pod interface's claim is named after the VM. A secondary interface's claim is the one whose `spec.vpcRef` names its VPC, and the claim of a further address is found by its label:
+
+```console
+$ kubectl get portclaims --namespace tenant-a --selector app.kubernetes.io/instance=vm-instance-fw,vm-instance.cozystack.io/address=web
+```
 
 ```yaml
 apiVersion: local.sdn.cozystack.io/v1alpha1
@@ -148,10 +152,14 @@ kind: EndpointAttachment
 spec:
   applicationRef: {kind: VMInstance, name: fw}
   endpoint:
-    serviceName: vm-instance-fw
-    address: web   # new, optional
-  loadBalancer: {...}
+    portClaimRef:
+      name: vm-instance-fw-<hash>   # the claim of address "web", as the lookup above prints it
+  loadBalancer: {method: WholeIP}
 ```
+
+Several attachments may target one VM, one claim each, and each renders its own `FloatingIP`. An attachment that names the VM's Service in `endpoint.serviceName` keeps its meaning: the pod interface's own address.
+
+**A public address on a secondary interface.** A secondary interface's claim can be named like any other, and cozyplane does not refuse the `FloatingIP`: it matches its target by VPC and address alone, so the FloatingIP becomes `Ready` and the attachment reports `Attached`. Whether the address then answers depends on two things nothing checks and no test covers ([lllamnyp/cozyplane#109](https://github.com/lllamnyp/cozyplane/pull/109)). The VPC's default RouteTable must route to `internet`, because `routeTable` applies to the pod interface only and a floating address translates replies only under an `internet` route. And the guest must route replies out of the secondary interface by source address, because its default route is on the pod interface and cozyplane drops a packet that leaves one interface with another's address. A further address on the pod interface needs neither: it uses the pod interface's table and default route.
 
 KubeVirt's DHCP offers one address per interface, so the guest configures the further ones itself. With `netplanDhcp` the chart adds them to the interface in cloud-init network-data, matched by the interface's MAC. cozyplane allocates a further address when the VM starts, after the chart has rendered, so the address appears in the guest after the VM is restarted, a new VM included.
 
@@ -178,25 +186,25 @@ This needs new API surface (an operator-scoped network object and a tenant grant
 ## User-facing changes
 
 - `VMInstance` gains `primaryNetwork`. `networks` now means additional interfaces only, and accepts several VirtualPrivateCloud names on the cozyplane variant. Both take `extraAddresses`.
-- `EndpointAttachment.spec.endpoint.address` is new and optional.
+- A public address is attached to a chosen address of the VM by naming its `PortClaim` in `EndpointAttachment.spec.endpoint.portClaimRef` (endpoint-attachments proposal). The chart's PortClaims carry the VM's lineage labels.
 - Anything that writes `VMInstance` values must put the pod interface's VPC into `primaryNetwork`.
 
 ## Upgrade and rollback compatibility
 
 - A VM on the default network, or with no `networks`, renders as before.
-- A VM created on v1.8.0 or later with `networks: [x]` has a pod-interface claim pinned to VPC `x`. On the new chart its render is refused with "move network x from networks to primaryNetwork". The running VM is untouched; only its HelmRelease stays failed until the values are moved. Moving them keeps the claim, so the VM keeps its address and MAC.
-- There is no automatic migration of values yet. Whether one ships, and where (a platform migration, the dashboard, or each consumer), is an open decision.
+- A VM created on v1.8.0 or later with `networks: [x]` has a pod-interface claim pinned to VPC `x`. A platform migration (number 72, in cozystack#5747) moves the first entry of `networks` into `primaryNetwork` for every `VMInstance` whose `primaryNetwork` is empty, on clusters that serve the cozyplane VPC API. The claim is named after the VM, so it keeps its name, VPC, address and MAC. The migration runs before the charts switch, so it suspends each release it changes and resumes it once the new chart is there; otherwise the old chart would render the moved values and put the VM on the default network.
+- Values written in the old shape after the migration, against an existing claim, are refused at render with "move network x from networks to primaryNetwork". The running VM is untouched; only its HelmRelease stays failed until the values are moved.
 - New values written in the old shape, with no claim to detect it from, render as written: the pod interface on the default network and `x` as a secondary interface.
 - Secondary interface claims created under the earlier `<vm>-<network>` naming are adopted by the lookup in §3.
 - Rollback: the older chart does not know `primaryNetwork` and refuses a second network. A VM that uses either needs its values moved back before its release renders again; the running VM is untouched.
-- The cozyplane image must come from cozyplane#98 or later together with the chart, and its agent's ClusterRole gains `list` on `portclaims` (cozyplane#99).
+- The chart needs cozyplane v0.1.7, the release that carries cozyplane#98, #99 and #103; its agent's ClusterRole gains `list` on `portclaims` (cozyplane#99). Cozystack ships v0.1.6 until the bump in *Rollout*.
 
 ## Security
 
 - The trust boundary for joining a VPC remains the `VPCBinding` in the consumer's namespace. The secondary attachment path checks it the same way as the primary one, and revoking a binding severs only that interface.
 - Tenants cannot create `NetworkAttachmentDefinition` objects and no longer need any.
 - A further address is a claim in the interface's own VPC; cozyplane refuses a child claim in another VPC, with a MAC of its own, or on the default network.
-- A public address on a further address goes through the same `EndpointAttachment` and address-claim checks as one on the interface's own address.
+- A public address on any of a VM's claims goes through the same `EndpointAttachment` and address-claim checks, and the claim must carry the lineage labels of the attachment's `applicationRef`. That check keeps an attachment consistent with its application; it is not a boundary against a tenant who may write PortClaims directly (endpoint-attachments, decision 0001).
 
 ## Failure and edge cases
 
@@ -211,20 +219,22 @@ This needs new API surface (an operator-scoped network object and a tenant grant
 
 - cozyplane unit and e2e tests: annotation parsing and refusals, claim matching by VPC, secondary Port labels and rebind, child claim resolution and admission (cozyplane#98, #99).
 - Helm unit tests in vm-instance: `primaryNetwork` and `networks` rendering for one, two and three networks, hashed names, adoption of existing claims, keeping a claim while the VMI uses it, the migration hint, refusals (duplicate VPC, routeTable without `primaryNetwork`, address changes); the KubeVirt feature gate per variant.
-- Controller tests: `endpoint.address` resolution by label and parent.
+- Controller tests for the PortClaim reference are listed in the endpoint-attachments proposal (cozystack#5818). The chart test there asserts the lineage labels on the pod interface's claim; the claims of secondary interfaces and further addresses need the same assert.
 - On a test cluster: a VM in two VPCs reaches a peer in each across nodes, keeps both addresses and MACs across stop/start, a live migration and a backup restore; network removal and addition on a running VM as in §5.
 
 ## Rollout
 
 1. cozyplane: secondary interfaces (#98), further addresses (#99), delivery fix (#103).
-2. Cozystack: the KubeVirt feature gate, `primaryNetwork`, secondary interfaces (#5747), with the cozyplane image from step 1.
-3. Cozystack: further addresses and `endpoint.address` (#5750).
-4. Consumers that write `VMInstance` values move the first network into `primaryNetwork` before or together with step 2.
+2. Cozystack: the cozyplane v0.1.7 image.
+3. Cozystack: the KubeVirt feature gate, `primaryNetwork`, secondary interfaces and migration 72 (#5747).
+4. Cozystack: further addresses (#5750).
+5. Cozystack: the PortClaim reference of `EndpointAttachment` (#5818), after cozystack/community#180. It does not depend on steps 3 and 4, but until they land a VM has one claim, so the reference selects the address the VM's Service already reaches.
+6. Consumers that write `VMInstance` values write the pod interface's VPC into `primaryNetwork` from step 3 on.
 
 ## Open questions
 
 - Hot-plug: should a network added to a running VM come up with its claim, or should the chart keep such a change for the next restart? Today it comes up with a pool address and changes address at the restart, which a guest with a static configuration does not expect.
-- Migration of existing values from `networks[0]` to `primaryNetwork`: automatic, and in which layer, or documented as a manual step?
+- Claim names. A secondary interface's claim and a further address's claim are named after a hash, which was fine while the name was internal. An attachment now names the claim, so a user has to look it up by label first. Should these claims get a readable name, with the collision the hash avoids (§3) handled another way?
 - Should cozyplane allocate a further address when its claim is created, not when the CNI first binds it? The guest would then get it at the first restart instead of the second.
 - Is a per-interface or per-VM limit (OCI and AWS cap by instance size) worth enforcing beyond 16 networks and 8 addresses, or is the namespace quota on `PortClaim` enough?
 
@@ -233,5 +243,6 @@ This needs new API surface (an operator-scoped network object and a tenant grant
 - Multus delegating to cozyplane through a `NetworkAttachmentDefinition` per VPC. This was the earlier revision of this proposal (cozystack#5507, cozyplane#83). It needed Multus on the variant, a conflist rename on every node with an ordered upgrade of the agent, and a NAD per VPC. Reading KubeVirt's annotation directly needs none of that, works on a standalone cozyplane, and the tenant shape is the same.
 - Keep `networks[0]` as the pod interface's VPC. It needs no migration, but the meaning of an entry depends on its position, and a VM in one VPC with nothing on the default network cannot be told apart from a VM that wants the default network plus one secondary interface.
 - Name claims `<vm>-<network>` and find them by name. Names collide across VMs, and the lookup breaks whenever the naming changes; finding them by VPC and label does not.
-- A public address per interface through a `vpc-ips` map annotation stamped by cozyplane. Child claims give each address its own name and object, so an `EndpointAttachment` can point at one directly, and the same mechanism carries several addresses on one interface.
+- A public address per interface through a `vpc-ips` map annotation stamped by cozyplane (lllamnyp/cozyplane#86). Claims give each address its own name and object, so an `EndpointAttachment` points at one directly, and the same mechanism carries several addresses on one interface.
+- Selecting the address with `endpoint.network` and `endpoint.address` fields on the attachment. See decision 0001 of the endpoint-attachments proposal.
 - Keep one interface and expose more through further addresses only. Some appliances can work with this, but it does not give separate networks, and lift-and-shift VMs expect real interfaces.
