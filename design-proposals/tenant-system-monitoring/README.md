@@ -63,9 +63,19 @@ The work is done in phases. Phases 1 to 5 go in order; phase 6 can start any tim
 
 ### Phase 2. Light stack, Grafana and Alerta opt-in
 
-- `packages/extra/monitoring` gets `grafana.enabled` and `alerta.enabled`. New tenant stacks have both off; existing stacks keep them on through the migration that adds the values.
-- Without Alerta, notifications go through native Alertmanager receivers (`telegram_configs`, `slack_configs`, `email_configs`, `webhook_configs`). The settings under `alerta.alerts` are rendered as Alertmanager receivers when Alerta is off.
-- The light stack is metrics and log storages, optional trace storage, `VMAlert` and `VMAlertmanager`.
+Phase 2 ships in two steps, each in its own pull request.
+
+Step 1, the switches:
+
+- `packages/extra/monitoring` gets `grafana.enabled` and `alerta.enabled`, both on by default. Nothing changes for new or existing stacks until somebody turns them off.
+- Without Alerta, Alertmanager still sends email. Telegram and Slack settings under `alerta.alerts` are refused when Alerta is off, so nobody loses these notifications silently.
+
+Step 2, the new default:
+
+- Without Alerta, the settings under `alerta.alerts` are rendered as native Alertmanager receivers (`telegram_configs`, `slack_configs`, `email_configs`, `webhook_configs`).
+- New tenant stacks have Grafana and Alerta off. Existing stacks keep them on through a migration that writes the values.
+
+The light stack is metrics and log storages, optional trace storage, `VMAlert` and `VMAlertmanager`.
 
 ### Phase 3. Platform monitoring moves to `cozy-monitoring`
 
@@ -91,7 +101,7 @@ The work is done in phases. Phases 1 to 5 go in order; phase 6 can start any tim
 ## User-facing changes
 
 - Phase 1: documentation only.
-- Phase 2: new tenant stacks come without Grafana and Alerta unless asked for; alert destinations work without Alerta.
+- Phase 2: step 1 adds the switches; from step 2 new tenant stacks come without Grafana and Alerta unless asked for, and alert destinations work without Alerta.
 - Phase 3: operators find platform monitoring in `cozy-monitoring`.
 - Phase 4: alerts, rules and receivers in the dashboard.
 - Phase 5: tenants lose Grafana and Alerta.
@@ -117,7 +127,7 @@ The work is done in phases. Phases 1 to 5 go in order; phase 6 can start any tim
 
 ## Testing
 
-- Chart unit tests: with `grafana.enabled` and `alerta.enabled` off, no Grafana or Alerta objects; receivers rendered from `alerta.alerts` and from `AlertReceiver`.
+- Chart unit tests: with `grafana.enabled` and `alerta.enabled` off, no Grafana or Alerta objects; from step 2, receivers rendered from `alerta.alerts` and from `AlertReceiver`.
 - e2e: an alert fired in a tenant with the light stack reaches a webhook receiver and shows in the dashboard.
 - Phase 3: platform dashboards and alerts work from `cozy-monitoring`; tenant reads through `observability-proxy` return no platform series.
 
