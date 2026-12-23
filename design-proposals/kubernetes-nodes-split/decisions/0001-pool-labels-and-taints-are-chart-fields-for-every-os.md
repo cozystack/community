@@ -2,7 +2,7 @@
 
 - **Number:** `0001`
 - **Date:** `2026-10-22`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0002`](./0002-the-chart-owns-the-gpu-label-and-a-kairos-pool-takes-no-zone-or-region.md) (who may set `gpu`, the unchanged render of a GPU pool, and one set of label rules for both OSes)
 - **Deciders:** `@lexfrei, @kvaps`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#103`](https://github.com/cozystack/community/pull/103)

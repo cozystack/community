@@ -14,7 +14,7 @@ Vendor-specific settings and release requirements belong in the hoster documenta
 ## Scope and related proposals
 
 - [`gpudevice`](../gpudevice/README.md) owns GPU classes, entitlement, license delivery and its rotation and revocation rules. [Record 0018](../gpudevice/decisions/0018-a-vgpu-license-reaches-each-vm-as-a-secret-volume.md) records the delivery decision.
-- [Kairos tenant worker pools](https://github.com/cozystack/community/pull/115) use the same Linux guest contract.
+- [Kairos tenant worker pools](../kairos-tenant-worker-pools/README.md) (cozystack/community#115) use the same Linux guest contract.
 - Golden image discovery, private sources and per-tenant image visibility are outside this proposal.
 
 ## Context

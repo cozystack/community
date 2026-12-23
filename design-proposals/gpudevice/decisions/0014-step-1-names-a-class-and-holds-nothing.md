@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#99`](https://github.com/cozystack/community/pull/99#issuecomment-6445311702)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#4998`](https://github.com/cozystack/cozystack/pull/4998) (the class), [`cozystack/cozystack#5008`](https://github.com/cozystack/cozystack/pull/5008) (the budgets and the interim check), [`cozystack/cozystack#5030`](https://github.com/cozystack/cozystack/pull/5030) (class entries and the VMI and launcher pod webhooks); #48's gate checking GPU keys at write: not yet
 
 ## Context
 

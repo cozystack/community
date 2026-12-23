@@ -6,7 +6,7 @@
 - **Deciders:** `@scooby87, @lllamnyp`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#66`](https://github.com/cozystack/community/pull/66)
-- **Implemented in:** [`cozystack/cozystack#3954`](https://github.com/cozystack/cozystack/pull/3954) — open at the time this record landed; this header line tracks its state and is updated when it merges
+- **Implemented in:** [`cozystack/cozystack#3954`](https://github.com/cozystack/cozystack/pull/3954)
 
 ## Context
 

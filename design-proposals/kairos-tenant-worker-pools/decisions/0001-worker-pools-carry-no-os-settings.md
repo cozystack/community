@@ -6,7 +6,7 @@
 - **Deciders:** `@kvaps`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#148`](https://github.com/cozystack/community/pull/148)
-- **Implemented in:** not yet ([`cozystack/cozystack#5500`](https://github.com/cozystack/cozystack/pull/5500), open)
+- **Implemented in:** [`cozystack/cozystack#5500`](https://github.com/cozystack/cozystack/pull/5500) (merged 2026-12-22)
 
 ## Context
 

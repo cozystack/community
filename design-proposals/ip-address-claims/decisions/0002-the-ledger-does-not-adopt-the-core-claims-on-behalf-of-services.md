@@ -6,7 +6,7 @@
 - **Deciders:** `@lllamnyp`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/address-controller#7`](https://github.com/cozystack/address-controller/pull/7)
-- **Implemented in:** [`cozystack/address-controller#7`](https://github.com/cozystack/address-controller/pull/7) (open); the held-before-minted rule is not yet implemented
+- **Implemented in:** [`cozystack/address-controller#7`](https://github.com/cozystack/address-controller/pull/7); the held-before-minted rule is not yet implemented
 
 ## Context
 

@@ -6,7 +6,7 @@
 - **Deciders:** `@lexfrei`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#176`](https://github.com/cozystack/community/pull/176)
-- **Implemented in:** not yet
+- **Implemented in:** [`cozystack/cozystack#5801`](https://github.com/cozystack/cozystack/pull/5801) (`gpu.modes`, the GPU admission, the pool chart), [`cozystack/cozystack#5806`](https://github.com/cozystack/cozystack/pull/5806) (the tenant image policy), both merged 2026-12-22
 
 ## Context
 
