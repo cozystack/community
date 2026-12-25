@@ -15,6 +15,8 @@ This proposal fixes the shape. A declaration returns whole resource lists instea
 - **Consumed by** [GPU classes and per-class budgets](../gpudevice/README.md), whose GPU keys (`<class>.gpuclass.cozystack.io/devices`) are ordinary keys of the gate (its section 5). The declaration shape here has to express them.
 - **Blocks** cozystack/cozystack#5397 (admission gate) and cozystack/cozystack#5401 (controller). Both are rebased onto the implementation of this proposal, not merged before it.
 - **Aligns with** cozystack/cozystack#5621 (per-resource pools, merged) and cozystack/cozystack#5402 (quota key spelling, open).
+- **Supersedes** cozystack/cozystack#5550, which refuses the hugepage sizes no declaration names (cozystack/cozystack#5449). Section 2 reserves them under their class key instead, so there is no size left to refuse. Nothing calls the evaluator until the gate lands, so the bug has no effect in between.
+- **Settles for the gate** cozystack/cozystack#5314: the gate and the controller read a tenant's budget from one source (section 6).
 - **Deferred**: the per-kind overhead table of #48 section 2 stays as it is; only the mechanism that measures it is specified here.
 
 ## Decisions
@@ -29,8 +31,12 @@ No record under this proposal yet. It amends [Tenant quotas as reservation limit
 - `pkg/reservation`: `Compile` and `Evaluate`, environment functions `instanceType(name)`, `preset(name)`, `quantity(x)`, `fail(reason)`; `ClassifyInstancetype`, which resolves a `VirtualMachineClusterInstancetype` to class keys (`cpu`, `dedicated-cpu`, `memory`, `hugepages-<size>`, `overcommitted-memory`).
 - Declarations for `vm-instance`, `vm-disk`, `kubernetes` and `kubernetes-nodes` (`packages/system/*-rd/cozyrds/*.yaml`).
 - `hack/check-rd-consumption.sh` and `cmd/check-consumption`: render every `-rd` chart and evaluate each declaration on default values against the rendered instance types. It checks that a declaration compiles and evaluates, not that it is right.
+- `pkg/reservation/aggregate.go`: `Aggregate`, which sums applications per namespace. It has no caller either: the gate and the controller sum per pool and need a stored figure for a member that no longer evaluates.
+- A GPU budget check, outside the evaluator: `gpu_budget.go` and `gpu_pools.go` in `pkg/registry/apps/application`, called on create and update, read `gpus` themselves.
+- `memory_floor.go` in the same package, which refuses a `resources.memory` below 1Mi beside a `resourcesPreset`, only when the write changes it.
+- No reservation switch and no pool lock. `--tenant-quota-reservation` and the per-process lock exist only in the two pull requests below.
 - No caller of the evaluator. The admission gate (cozystack/cozystack#5397) and the controller (cozystack/cozystack#5401) are open and on hold.
-- Tenant pools are per resource since cozystack/cozystack#5621 (`internal/controller/tenantquota/pool.go`, `pkg/registry/apps/application/quota.go`): a namespace draws each resource from its nearest ancestor that declares that resource.
+- Tenant pools are per resource since cozystack/cozystack#5621 (`internal/controller/tenantquota/pool.go`, `pkg/registry/apps/application/quota.go`): a namespace draws each resource from its nearest ancestor that declares that resource. Each file has its own `poolRootOf`.
 
 ### The problem
 
@@ -47,7 +53,7 @@ Two smaller problems sit next to these. The gate's pools are not per resource, s
 - A declaration contains no refusal that the chart also makes. A value rule lives in one place, the kind's schema, and is enforced at admission.
 - CI fails when a kind's rendered workloads request a figure, for a key the tenant is budgeted on, that its declaration does not reserve and the overhead table does not list.
 - Presets have one source, a data file read by both the charts and the evaluator. `pkg/reservation/presets.go` does not exist.
-- The gate, the controller and the GPU interim check use the evaluator through one interface, and agree on pools per resource and on quota key spelling.
+- The gate and the controller use the evaluator through one interface, and agree on each tenant's budget, on pools per resource and on quota key spelling. The interim GPU check is replaced, not kept beside them.
 
 ### Non-goals
 
@@ -66,7 +72,7 @@ The evaluator is built for these callers, not the other way round. Each one's ne
 |---|---|---|
 | Admission gate (`pkg/registry/apps/application`) | the object written, the release it replaces, every member of the pool | a figure or a refusal reason for the written object; for a member, a figure, or a stored figure when the values no longer evaluate; a way to tell "the environment could not be read" from "these values are wrong" |
 | Pool controller (`internal/controller/tenantquota`) | every application, per pool, per resource | the same figure the gate stored, computed the same way |
-| GPU interim check (GPU proposal, section 5) | `vm-instance`, `kubernetes-nodes` | class keys named by values |
+| Conformance check in CI (section 4) | every declared kind, on a corpus of values | the same figure the gate computes, from fixtures |
 | Option sources and catalog | an instance type or a preset on its own | what one unit reserves, from the same code |
 
 So the evaluator exposes:
@@ -83,7 +89,11 @@ func Unit(env Environment, ref UnitRef) (ResourceList, error)
 
 The stored figure (`reservation.cozystack.io/reserved`, `{valuesHash, resources}`) and the hash of the values move into `pkg/reservation` with this interface, so that the gate and the controller cannot compute them differently. Today each keeps a copy, and a drift test in cozystack/cozystack#5401 compares them.
 
-The evaluator lands with its first caller, not before. The implementation pull request carries the evaluator change and the gate together, behind the existing flag.
+The evaluator change lands with its first caller, the conformance check, and not before. The gate follows in its own pull request, off by default behind `--tenant-quota-reservation`, which cozystack/cozystack#5397 introduces. That branch is rebased onto the evaluator change before the change merges, so the interface is tried by the gate first. `Aggregate` is removed in the same change unless the gate or the controller uses it by then.
+
+**The GPU check on `main` is replaced, in two steps.** While the gate is off, `gpu_budget.go` keeps deciding, with its own reader. While the gate is on, its budget part stands aside and `gpuDevices()` supplies the figures, as section 5 of the GPU proposal says; it is deleted in the release where the gate is on by default. Class validation is not a budget and stays. `GPURemainingBudget`, which feeds the option source, reads the gate's pools once the gate is on.
+
+The two count a worker pool differently today: the declaration takes the higher of `minReplicas` and `maxReplicas`, the GPU check takes `maxReplicas` and refuses `minReplicas` above it. For a pool the GPU check accepts, the figures are equal. For a pool stored before that refusal existed, the higher one is right, because Cluster API starts the pool at its floor, so the declaration's count is kept. The refusal itself, which the chart also makes, becomes a listed rule (section 3). A test pins that both paths give the same verdict on the same accepted values until the GPU check is deleted.
 
 ### 2. The declaration returns resource lists
 
@@ -123,9 +133,16 @@ The value rules a chart enforces with `fail` today, when they depend on values a
 
 **Rules see the values the evaluator sees.** Type checking, defaulting against the schema and the handling of explicit nulls move out of `Evaluate` into one preparation step in `pkg/reservation`. The rules run on its result, and so does the declaration. For a transition rule, `oldSelf` is the stored values put through the same step. On raw values a rule guarded by `has()` would skip a field that defaulting then fills in, and the evaluator would size values no rule had checked.
 
-An update that leaves the spec unchanged skips the rules, so a stored application that breaks one can still have its metadata edited and its finalizers removed.
+**An unchanged value is not refused.** On an update, a rule that does not read `oldSelf` is skipped when the value at its schema path is the same before and after, both taken through the preparation step. A rule inside a list compares the whole list. This is how the Kubernetes API server treats CRD rules, and how `memory_floor.go` already behaves. A stored application that breaks a rule can still have its metadata, its finalizers and its other fields edited.
 
-For `vm-instance` this moves the three rules its declaration copies: whole cores and sockets, the 1M memory floor, and "`cpu`, `sockets` and `memory` together or none of them". The chart's `fail` for each is removed in the same change, so the rule exists in one place. The declaration loses `resourcesValid` and `partial` and keeps only the precedence that decides the size.
+Two declarations have refusals to move:
+
+- `vm-instance`, the three its declaration copies: whole cores and sockets, the 1M memory floor, and "`cpu`, `sockets` and `memory` together or none of them".
+- `kubernetes-nodes`, the three its declaration makes with `fail()`: `proxmox` needs `cpu` and `memory`, whole cores on KubeVirt, and `cpu` and `memory` together or neither. The first two read `substrate`, so they sit at the root of the schema. `minReplicas` above `maxReplicas` on a pool with GPU class entries moves with them.
+
+The chart's `fail` for each is removed in the same change, so the rule exists in one place, and the declarations keep only the precedence that decides the size. After that no in-tree declaration calls `fail()`. The charts' other refusals stay where they are, since no declaration copies them.
+
+`memory_floor.go` stays as it is. It covers `resources` blocks beside a `resourcesPreset`, which neither kind has, so no rule is checked twice.
 
 The same mechanism carries rules on updates. cozystack/cozystack#5397 refuses lowering a `vm-disk`'s `storage` in Go, because the chart only ever grows the volume; as a transition rule on `storage` (`quantity(self).compareTo(quantity(oldSelf)) >= 0`) it becomes data on the kind, like the rest, and is listed like the rest.
 
@@ -135,16 +152,22 @@ The same mechanism carries rules on updates. cozystack/cozystack#5397 refuses lo
 
 `hack/check-rd-consumption.sh` grows from "the declaration evaluates" to "the declaration reserves what the chart renders". For each kind, CI:
 
-1. renders the chart for each case of a values corpus: the defaults, each file under the kind's `examples/`, and the cases in `packages/system/<kind>-rd/tests/consumption/*.yaml`, which the declaration's author adds for every branch of the declaration;
-2. sums what the rendered objects ask for, per key the tenant is budgeted on: container limits for `cpu` and `memory` (the side that holds the declared size, before any allocation ratio), the guest size of each `VirtualMachine` and its instance type, PVC requests for `storage`, `LoadBalancer` Services for `services.loadbalancers`, GPU entries per class;
+1. renders the chart for each case of a values corpus: the defaults, and the cases in `packages/system/<kind>-rd/tests/consumption/*.yaml`, which the declaration's author adds for every branch of the declaration;
+2. sums what the rendered objects ask for, per key the tenant is budgeted on: container limits for `cpu` and `memory`, the guest size of each `VirtualMachine` and its instance type, PVC requests for `storage`, `LoadBalancer` Services for `services.loadbalancers`, GPU entries per class;
 3. evaluates the declaration on the same values;
 4. fails when the rendered figure exceeds the reserved one by more than the kind's entry in `packages/system/<kind>-rd/tests/consumption/overhead.yaml`.
+
+**Limits, not requests.** Limits hold the declared size: cozy-lib divides only the request by the allocation ratio. A container that sets a request and no limit is counted at its request, and one that sets neither fails the check unless the overhead file names it. The render sets every allocation ratio to 1, so that a request read this way is the declared size too.
+
+**Every rendered type is accounted for.** Most charts render an operator's object rather than pods, a `MachineDeployment` or a `KamajiControlPlane` for instance, so the check has a small reader per type that turns the object into what its workloads ask for. A rendered type with no reader fails the check, unless it is on the list of types that run nothing, such as `Role` or `Secret`. A chart that wraps another chart in a `HelmRelease` is followed into that chart.
 
 The overhead file is #48's table, as numbers. A chart change that adds an unreserved sidecar, or moves a precedence rule, fails CI until the declaration or the overhead file changes with it, and the reviewer sees which.
 
 The render has no cluster behind it, and the charts call `lookup`: `vm-instance` fails when its instance type is not found, and `kubernetes-nodes` reads its `WorkerClass`. So the check renders with a `lookup` that answers from fixtures: the instance types and preferences as their own package renders them, plus the objects a case lists next to its values. A case whose render fails is a failed check, never a skipped one. Presets need no fixture, because section 5 keeps them out of `lookup`.
 
 The check renders charts in CI only. Admission never renders.
+
+**The gate depends on this check.** A declaration is a second copy of the chart's sizing, and phases 1 and 2 showed that the copies drift without anyone noticing. So the check is required in CI, and green for every declared kind, before the gate merges, and a kind added later brings its corpus and overhead file with its declaration.
 
 ### 5. Presets are one data file
 
@@ -166,7 +189,9 @@ This replaces #48's suggestion of presets as cluster objects. The reasons are in
 
 ### 6. Pools per resource, one key spelling
 
-The gate uses `main`'s pool model: for each key, the root is the nearest ancestor that declares that key (`poolRootOf`), and a sub-tenant's declared amount of a key is carved out of the pool its parent draws that key from. The gate's own `poolOf`, which takes a tenant declaring any key as the root for every key, is replaced by the shared function.
+The gate uses `main`'s pool model: for each key, the root is the nearest ancestor that declares that key (`poolRootOf`), and a sub-tenant's declared amount of a key is carved out of the pool its parent draws that key from. The gate's own `poolOf`, which takes a tenant declaring any key as the root for every key, is replaced by the shared function. The two copies of `poolRootOf` on `main` become that one function, which the gate, the controller and the legacy check all call.
+
+**A tenant's budget has one source: the `resourceQuotas` in the values of its stored `HelmRelease`.** Admission reads it there today, while the controller reads the `ResourceQuota` rendered in the tenant's namespace, so a child whose namespace was never rendered is a carve-out for one and not for the other (cozystack/cozystack#5314). With the switch on, the gate and the controller read the stored values through one function, and such a child is a carve-out from the moment it is stored, on both sides. With the switch off, the controller keeps reading the rendered quota, because the quotas it writes are in that object's keys and ratios, so cozystack/cozystack#5314 stays open for that path.
 
 A write that grows several keys takes the lock of each key's root, in sorted order, so two writes never wait on each other in opposite orders.
 
@@ -176,7 +201,7 @@ Quota keys are spelled as `main` admits them. cozystack/cozystack#5402 refuses `
 
 The per-pool lock covers one process. The API server runs two replicas, so two writes into one pool can still pass together on different replicas.
 
-The gate takes a coordination `Lease` per pool root, with the check against a fresh read from the API server and the write inside the lease. An implementation exists from earlier tenant quota work: a 10s critical section in a 15s lease, expiry measured from when a replica first saw the current lease version so clock skew does not matter, a 429 after 30s of waiting and a 503 when the lease cannot be read. It is not a fence: a write near the end of the section can still commit after another replica takes the lease, and replicas of an older version bypass it during a rolling update. It is keyed cluster-wide today and is keyed per pool root here.
+The gate takes a coordination `Lease` per pool root, with the check against a fresh read from the API server and the write inside the lease. The code is not in the repository, on `main` or in a pull request: it was [offered in the review of cozystack/cozystack#5397](https://github.com/cozystack/cozystack/pull/5397#issuecomment-7498280841), from earlier tenant quota work, as a follow-up to that pull request. As described there, it has a 10s critical section in a 15s lease, expiry measured from when a replica first saw the current lease version so clock skew does not matter, a 429 after 30s of waiting and a 503 when the lease cannot be read. It is not a fence: a write near the end of the section can still commit after another replica takes the lease, and replicas of an older version bypass it during a rolling update. It is keyed cluster-wide today and is keyed per pool root here. A compare-and-swap on a stored counter would close more of the race; [Alternatives considered](#alternatives-considered) says why it is not chosen.
 
 GPU keys are why this is needed now rather than later: no namespace `ResourceQuota` stands under them, so an overshoot does not correct itself.
 
@@ -218,9 +243,10 @@ Best effort is acceptable for them because the overshoot is bounded and visible.
 
 ## Testing
 
+- Unit, budgets: a child tenant with a declared quota and no rendered namespace is the same carve-out for the gate and for the controller.
 - Unit, evaluator: `reserve` sums lists; an instance type with an unlisted hugepage size reserves it; `gpuDevices` names class keys; `ErrInvalid` and `ErrUnavailable` are distinguishable.
-- Unit, schema enforcement: each moved rule refuses at create and update with its message; values that render today pass; a rule in the schema that is not listed does not run; a rule and the declaration see the same values when a field is omitted, defaulted or null; an update that leaves the spec unchanged passes.
-- CI, conformance: the corpus of section 4 for the four declared kinds; a deliberately unreserved sidecar in a test chart fails the check.
+- Unit, schema enforcement: each moved rule refuses at create and update with its message; values that render today pass; a rule in the schema that is not listed does not run; a rule and the declaration see the same values when a field is omitted, defaulted or null; an update that leaves the value at a broken rule's path unchanged passes, and one that changes it to another invalid value is refused.
+- CI, conformance: the corpus of section 4 for the four declared kinds; a deliberately unreserved sidecar in a test chart fails the check, and so does a rendered type with no reader.
 - Unit, pools: the gate and `main`'s admission compute the same pool, per key, for a child that declares only an unrelated key.
 - Unit, stored figure: a write carrying a forged `reservation.cozystack.io/reserved` with a matching `valuesHash` is admitted, and stored, at the evaluated figure.
 - Integration, presets: for every entry of the file, a chart render and an evaluation agree; changing an entry, or removing one a schema still lists, fails CI.
@@ -229,14 +255,31 @@ Best effort is acceptable for them because the overshoot is bounded and visible.
 ## Rollout
 
 1. This proposal.
-2. One pull request in cozystack/cozystack: the evaluator interface and `reserve`, the four declarations moved, schema enforcement with `vm-instance`'s three rules moved out of its chart, the preset file and its two readers, the shared pool and key functions. cozystack/cozystack#5397 is rebased onto it.
-3. The conformance check, required in CI.
-4. The per-pool `Lease` and the single switch, with cozystack/cozystack#5401 rebased onto them.
-5. Phase 4 of #48 on this shape.
+2. The implementation in cozystack/cozystack, as separate pull requests, in this order:
+   1. The preset file and its two readers. No figure changes.
+   2. The preparation step and the enforcement of listed rules, with the rules of `vm-instance`, `kubernetes-nodes` and `vm-disk` moved.
+   3. The evaluator interface and `reserve`, the four declarations moved, and the conformance check, required in CI from this pull request on.
+   4. The shared pool, budget and quota key functions, with the legacy check and the controller moved onto them. Pools and verdicts do not change.
+3. The gate, cozystack/cozystack#5397 rebased onto step 2, with the per-pool `Lease`. Off by default.
+4. The controller, cozystack/cozystack#5401 rebased onto the gate, with the single switch.
+5. Phase 4 of #48 on this shape, kind by kind.
+
+### What phase 4 costs per kind
+
+Every declared kind carries a declaration, a values corpus and an overhead file, and a chart change that touches sizing updates them. The check of section 4 makes a forgotten update fail. What a kind costs first depends mostly on what its chart renders. Of the 31 kinds on `main`, 4 are declared and 27 are left:
+
+| Kinds | Count | Work per kind |
+|---|---|---|
+| `bootbox`, `bucket`, `etcd`, `info`, `ingress`, `monitoring`, `seaweedfs`, `tenant`, `virtualprivatecloud` | 9 | Small: an exemption, or one fixed line. #48 exempts the tenant modules and reserves only storage for `monitoring`; the others are confirmed one by one |
+| `tcp-balancer`, `vpn` | 2 | Small: the chart renders a `Deployment`, which needs no reader of its own |
+| `clickhouse`, `foundationdb`, `kafka`, `mariadb`, `mongodb`, `opensearch`, `postgres`, `rabbitmq`, `redis`, `valkey` | 10 | Medium: a declaration, and a reader for the operator's object. `redis` and `valkey` share one |
+| `computeplane`, `external-dns`, `harbor`, `nats`, `openbao`, `qdrant` | 6 | Medium to large: the workloads are behind a nested `HelmRelease`, which the check has to follow. `harbor` is the largest, with several components |
+
+The small ones go first, then the operator-backed kinds, then the nested ones.
 
 ## Open questions
 
-- Does the conformance check compare limits, or requests with the allocation ratio undone? Limits hold the declared size for cozy-lib charts; a kind that sets no limits would need the second. This is settled in the implementation, before the check becomes required.
+None.
 
 ## Alternatives considered
 
@@ -253,5 +296,7 @@ Best effort is acceptable for them because the overshoot is bounded and visible.
 **Render the chart at admission.** Rejected in #48 and still rejected: a chart fetch and a full render on the request path, and figures that include overhead.
 
 **Keep `presets.go` with a parity test against the template.** Rejected in #48: a test that parses a Helm template is fragile, and two copies stay two copies.
+
+**Optimistic concurrency on a stored counter instead of a `Lease`**, as the upstream `ResourceQuota` admission plugin does: each pool root has an object holding what is reserved, and a write is admitted by a compare-and-swap that adds its figure. It is stronger against overshoot, since two replicas cannot both take the same room, and it makes no write wait. Not chosen, because of what the counter costs. It is charged before the application is stored, so a write that then fails leaves it too high, and tenants are refused room they have until a controller recounts. A recount has to avoid giving back a charge whose application it cannot see yet, so it needs to track writes in flight. Deletions and releases changed outside the API need the recount too. #48 makes the stored applications the only account of what is reserved, to get a counter that can be stale off the admission path. With the `Lease` the sum is always read from them, and the price is the bounded overshoot of section 7. If that overshoot is seen in practice, the counter is the next step, and it changes neither the declaration nor the evaluator.
 
 **A single API server replica instead of a `Lease`.** Possible, but a default rolling update still overlaps two pods, so it also needs a `Recreate` strategy and a short outage on every API server rollout. The `Lease` keeps two replicas.
