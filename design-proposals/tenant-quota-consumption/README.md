@@ -156,7 +156,7 @@ u1.small: {cpu: "1", memory: 4Gi, ephemeral-storage: 2Gi}
 medium: {cpu: "1", memory: 1Gi, ephemeral-storage: 2Gi}
 ```
 
-- cozy-lib's preset helper reads the file through the library chart's own `.Files` and keeps failing the render on an unknown name. There is no `lookup`, so `helm template`, helm-unittest and the check of section 4 resolve presets exactly as a real install does.
+- cozy-lib's preset helper reads the file as `(index $.Subcharts "cozy-lib").Files`, since a library template's plain `.Files` is that of the chart including it, and keeps failing the render on an unknown name. There is no `lookup`, so `helm template`, helm-unittest and the check of section 4 resolve presets exactly as a real install does.
 - The evaluator embeds the same file with `go:embed`, from a small Go package next to it. There is no object to read, so a preset is never unavailable.
 - An entry's figures never change: a changed preset is a new name, as #48 section 3 requires for instance types. A name goes away only with the change that drops it from every schema that lists it, as #48 plans for the legacy ones. CI compares the file with the base branch and refuses anything else. This also keeps an out-of-tree chart that vendors an older cozy-lib in agreement with the evaluator on every name it knows.
 
