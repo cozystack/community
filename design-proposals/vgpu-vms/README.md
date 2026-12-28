@@ -3,6 +3,10 @@
 - **Title:** `vGPU licensing for virtual machines: the licensee, token delivery, license server reachability, usage and revocation`
 - **Author(s):** `@lexfrei`
 
+## Decisions
+
+- [0001. On a class with the hoster's license, a guest driver is updated by recreating the VM from the hoster's image](./decisions/0001-a-hoster-licensed-guest-gets-a-new-driver-with-a-new-image.md)
+
 ## Overview
 
 A vGPU guest needs a license from an NVIDIA license server and a client configuration token that names that server. A token baked into a shared guest image is readable by every tenant that can clone it.
@@ -78,11 +82,16 @@ Stuck leases can be released on the license server. Releasing a lease does not r
 
 The guide covers the reference guest scripts, licensing configuration, server connectivity, lease reconciliation and rotation. It keeps vendor ports, release limits, degradation behaviour and driver compatibility requirements with their NVIDIA sources and release context.
 
-Host vGPU Manager upgrades are checked against the guest drivers in use. If a guest driver becomes incompatible, an entitled tenant can update the driver inside the guest. The hoster also offers an updated image for new VMs or tenants who choose to recreate theirs. The hoster checks NVIDIA's distribution terms before offering driver-bearing images.
+Host vGPU Manager upgrades are checked against the guest drivers in use. The hoster never offers a guest driver from a later vGPU release than the vGPU Manager of any host that serves the class, so a driver that needs the upgraded vGPU Manager is offered only after all of those hosts are upgraded. If the upgraded vGPU Manager would no longer support a driver in use, the hoster first offers an image with a driver that both the current and the upgraded one support, where there is one, so that VMs can be recreated before the upgrade.
+
+Who updates the driver in an existing VM depends on whose license the class uses ([record 0001](./decisions/0001-a-hoster-licensed-guest-gets-a-new-driver-with-a-new-image.md)):
+
+- On a class with a `license`, the hoster offers an updated image and the tenant recreates the VM from it, which replaces the system disk. Updating the driver inside the guest is not a supported path there, because the tenant may have no source for the driver. The hoster is responsible for how the driver reaches tenants under its own NVIDIA agreement, and checks that agreement before offering driver-bearing images.
+- On a class without a `license`, the tenant gets the driver through its own NVIDIA entitlement and can update it inside the guest. The hoster tells these tenants which driver releases its hosts support and when a host upgrade will change that.
 
 ## User-facing changes
 
-Hosters get a licensing guide and reference scripts. Tenants on licensed classes need no manual token setup when their image follows the contract; BYOL tenants configure their own guest licensing.
+Hosters get a licensing guide and reference scripts. Tenants on licensed classes need no manual token setup when their image follows the contract; BYOL tenants configure their own guest licensing. On a licensed class, a new guest driver arrives with an updated image and a recreated VM. BYOL tenants can update the driver themselves.
 
 ## Upgrade and rollback compatibility
 
@@ -101,7 +110,7 @@ Rolling back `gpudevice` removes the license CD-ROM as its [rollback section](..
 - A VM waits for its license copy: check the class and the hoster's source Secret using the diagnostics in `gpudevice`.
 - A guest runs unlicensed: check guest license status, server reachability, available licenses and guest configuration. Restart the license client after fixing connectivity; restart the VM to pick up a changed platform token.
 - A guest keeps an old platform token: restart the VMI before the old allocation stops serving it.
-- A driver fails after a host upgrade: update it inside the guest to a compatible version, or recreate the VM from an updated image.
+- A driver fails after a host upgrade: on a class with a `license`, recreate the VM from the hoster's updated image. If no driver fits both the current and the upgraded vGPU Manager, that image comes only after the last host of the class is upgraded, and the VM has no working vGPU until then. On a class without one, the tenant updates the driver inside the guest to a compatible version from its own source, or recreates the VM from its own image.
 
 ## Testing
 

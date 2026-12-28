@@ -91,7 +91,7 @@ Step 2:
 ### Non-goals
 
 - Prices and charging. They live in an external billing system, keyed by class name.
-- The vGPU guest driver and the license server. The hoster provides them and its license token, which the platform only delivers (section 6).
+- The vGPU guest driver and the license server. The hoster provides them and its license token, which the platform only delivers (section 6). The exception is a VM on a vGPU class without a `license`, whose tenant brings its own driver and license.
 - The catalog UI. This proposal provides the data a portal reads.
 - GPUs for pods inside tenant clusters (gpu-operator in a tenant cluster, HAMi).
 - Time-slicing one GPU between tenants, and live migration of GPU VMs.
@@ -294,7 +294,7 @@ The catalog is the list of `GPUClass` objects with `displayName`, model, mode, p
 
 The dashboard reads the catalog through a new `gpuclass` option source, which also returns the tenant's remaining budget per class; `OptionItem` gains optional integer fields for `free`, `maxFreePerNode`, `maxCount` and `remainingBudget`, and a portal offers the smallest of `maxFreePerNode`, `remainingBudget` and `maxCount` as the largest entry, leaving out a field that is absent because it sets no limit. The remaining budget is the smaller of what the class key and the total key have left, each in its own pool, as section 5 counts them ([0024](./decisions/0024-a-class-budget-is-a-cap-like-every-other-quota-key.md)); a key with no pool sets no limit, and the figure does not go below 0. Through it, a tenant under a shared parent budget can see how many GPUs its siblings declare, as a number, without names. This is accepted: the alternative is a budget the tenant can only discover by a refused write, which is the failure this proposal removes. For a vGPU class and a tenant without the vGPU entitlement, `remainingBudget` is 0. The existing `gpu` source keeps serving raw names while they are allowed.
 
-vGPU needs a license, and passthrough needs one only for graphics. Compute (C-series) profiles are licensed through NVIDIA AI Enterprise, graphics (Q-series) profiles through NVIDIA vGPU software. The hoster provides the license server, the token and the guest drivers, and the platform delivers the token and the `FeatureType` of a vGPU class with a `license` to each VM and worker of an entitled tenant (section 6). A passthrough class carries no `license`, so a licensed passthrough GPU for graphics still gets its token through a private image the hoster gives the tenants it licenses, not through the shared golden images. The class's `mode` tells a portal and a tenant which case applies.
+vGPU needs a license, and passthrough needs one only for graphics. Compute (C-series) profiles are licensed through NVIDIA AI Enterprise, graphics (Q-series) profiles through NVIDIA vGPU software. The hoster provides the license server, the token and the guest drivers, except for a VM on a vGPU class without a `license`, and the platform delivers the token and the `FeatureType` of a vGPU class with a `license` to each VM and worker of an entitled tenant (section 6). A passthrough class carries no `license`, so a licensed passthrough GPU for graphics still gets its token through a private image the hoster gives the tenants it licenses, not through the shared golden images. The class's `mode` tells a portal and a tenant which case applies.
 
 ### 8. Migration of existing `gpus`
 
