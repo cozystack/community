@@ -38,7 +38,7 @@ None yet. Decision records go to `./decisions/` as implementation proceeds.
 - Lock, unlock and destroy through one field in `Tenant` values, with a grace period on destroy.
 - Key state visible to the tenant and to integrators as conditions with stable reasons.
 - Nobody but the key controller can delete or replace a platform key.
-- Core changes only by one rendered ConfigMap; no new API in cozystack-api, no change in the driver, no cryptography in Cozystack beyond generating random bytes.
+- Core changes only by one rendered ConfigMap; no new API in cozystack-api, nothing about lock, destroy or tenants' settings in the driver, no cryptography in Cozystack beyond generating random bytes.
 
 ### Non-goals
 
@@ -264,7 +264,7 @@ The reasons are stable, so integrators build on them:
 | `DestroyPending` | False | `state: Destroyed` within the grace period; `status.deletionAt` holds the time |
 | `VolumesOpen` | False | the grace period is over; the controller waits for the PVCs in `openVolumes` to close |
 | `KeyDestroyed` | False | the Secret is deleted |
-| `NewKeyBlocked` | False | no key, and volumes or snapshots still record an old `kek-id`, or a restored claim or a volume with data records none; a new key needs a higher `keyGeneration`, or in the second case the old key put back |
+| `NewKeyBlocked` | False | no key, and volumes or snapshots still record an old `kek-id`, or a restored claim or a volume with data records none, or a bound claim's volume has no driver record at all; a new key needs a higher `keyGeneration`, or in the second case the old key put back |
 | `ModeChangeBlocked` | False | the mode differs from the mode the existing key was created under |
 | `StateNotSupported` | False | `Locked` or `Destroyed` in the external mode |
 | `KeyMissing` | False | no tenant-key volume yet in the platform mode, or nobody has written the Secret yet in the external mode |
@@ -275,6 +275,14 @@ The backend records an Event on the PVC on every open and close, with the node a
 ### Contract with the tenant chart
 
 The `volume-encryption` ConfigMap is the one link between core and the `cozystack-encryption` package, so it is a written contract in cozystack: `mode` (`platform` or `external`), `state` (`Active`, `Locked` or `Destroyed`) and `keyGeneration` (an integer, default 1). The tenant chart checks what it renders against shared fixtures in helm-unittest, and the key controller checks that it reads the same fixtures in its unit tests. The driver is not part of it.
+
+### Contract with the driver
+
+The key controller depends on what blockstor-csi writes, so those items are part of the driver's [contract](../tenant-volume-encryption/README.md#contract), with fixtures kept in blockstor-csi: the volume properties `mode`, `owner-namespace`, `kek-id` and `phase` under `Aux/tenant-key.blockstor.org/`, the Event reason `KmsAccessDenied` on the PVC, and the `g<N>-` prefix of `kek-id`, reserved for the controller.
+
+Cozystack keeps a copy of those fixtures, taken from the tag of the blockstor-csi image the linstor package pins, by the same kind of make target that already copies blockstor's CRDs. The copy records its tag. A unit test fails when that tag differs from the pinned image's, so a driver bump brings the new fixtures with it, and the controller's reader runs over every one of them. A property renamed in the driver then fails the pull request that bumps the driver.
+
+The controller does not rely on the tests alone. The driver writes its record before a PV exists, so a bound tenant-key claim whose volume has no record means the two disagree. The controller then mints nothing and reports `NewKeyBlocked`.
 
 ### External mode
 
@@ -349,7 +357,7 @@ If the restore ran first, the controller reports `NewKeyBlocked` on the restored
 - New `cozystack-encryption-crd` and `cozystack-encryption` charts, enabled by the platform together with blockstor-csi; `cozystack-encryption` has a grace period setting, 7 days by default.
 - No application API changes. Tenants opt in by picking a tenant-key class; the console marks those classes by their label.
 - Tenant guide: the two modes; that lock and destroy of a platform key are requested from the provider, and that the external mode has neither; that a locked volume shows "secret not found" on the pod and the reason in `VolumeEncryptionKey`; the grace period; the explicit new key; that deleting a parent tenant destroys the keys of all descendants, and locking a parent does not lock its children; that PVCs, PVs and snapshots under a destroyed key stay until their applications are deleted; tenant deletion as an immediate crypto-shred; the etcd retention rule; the event TTL.
-- Operator guide: putting a lost key back, as above; locked keys block live migration during drains; a disk from a golden image costs its full size on every replica, and `fstrim` in the guest gives space back.
+- Operator guide: a lock takes effect when `VolumeEncryptionKey` shows `KeyLocked`, not when the value is set; if it does not, check that `cozystack-key-controller` is running, because volumes keep opening until it is; putting a lost key back, as above; locked keys block live migration during drains; a disk from a golden image costs its full size on every replica, and `fstrim` in the guest gives space back.
 
 | Component | Change |
 |---|---|
@@ -357,7 +365,8 @@ If the restore ran first, the controller reports `NewKeyBlocked` on the restored
 | `cozystack-encryption-crd` chart (new) | the `VolumeEncryptionKey` CRD only |
 | `cozystack-encryption` chart (new, depends on `cozystack-encryption-crd`; both in one new PackageSource) | the key controller, the tenant-view ClusterRole, the admission policies, the MutatingAdmissionPolicy for the Velero label, the grace period setting |
 | platform | enables the PackageSource only where the blockstor-csi backend is selected |
-| linstor package, blockstor-csi, cozystack-api, cozystack-controller | no change |
+| blockstor-csi | records `KmsAccessDenied` as a Warning Event on the PVC; its contract covers the volume properties and the reserved `kek-id` prefix, with fixtures |
+| cozystack-api, cozystack-controller, linstor package | no change beyond shipping that driver |
 
 ## Upgrade and rollback compatibility
 
@@ -383,6 +392,8 @@ If the restore ran first, the controller reports `NewKeyBlocked` on the restored
 | Case | Behaviour |
 |---|---|
 | Key controller down when the first PVC appears | the pod waits until the Secret is written |
+| `Locked` or `Destroyed` set while the key controller is down | nothing is locked: the Secret stays in place and volumes keep opening until the controller is back and moves it. `VolumeEncryptionKey` keeps its old reason, so a lock counts only once it shows `KeyLocked`, or `DestroyPending` for a destroy |
+| The driver's record is missing or under other names | a bound tenant-key claim without a record blocks a new key; `NewKeyBlocked` |
 | Two PVCs at once in a namespace without a key | the Secret is created once; the loser gets `AlreadyExists` |
 | Controller crash in the middle of a move | both Secrets exist for a moment; the next pass finishes the move in the direction of the desired state |
 | `Locked` or `Destroyed` during a drain | live-migration targets cannot stage; the drain blocks on those VMs |
@@ -400,6 +411,7 @@ If the restore ran first, the controller reports `NewKeyBlocked` on the restored
 ## Testing
 
 - Unit, key controller: Secret creation on the first PVC and only once; lock, unlock and destroy as moves, including a crash between the two steps; the grace period from the setting, cancel, and the wait for open volumes; every row of the key generation table, including a restored claim seen before its volume and a volume no node has opened; mode changes blocked in both directions; `StateNotSupported` in the external mode; nothing done without the ConfigMap; the backend's CRDs absent, with no key minted or deleted on an unknown count; every condition reason.
+- Unit, driver contract: the controller reads every fixture copied from blockstor-csi as the driver means it; the copy's tag matches the pinned image; a bound claim without a record blocks a new key; a lock set while the controller was down is applied on its first pass.
 - Admission policies: the controller cannot touch another Secret, or a key Secret outside the platform mode; nobody else can create, change or delete a platform key; a managed Secret stays protected after the mode is flipped; an unchanged `kubectl replace` and an empty server-side apply pass every guard, while a changed `kek` or a removed label is refused; a key Secret without the Velero label is refused; namespace deletion still works under both namespace controller identities; an absent ConfigMap blocks nobody's Secret writes, in tenant namespaces or in `kube-system`.
 - helm-unittest: the tenant chart renders the ConfigMap for every tenant, `tenant-root` included, and it matches the contract fixtures; `cozystack-encryption-crd` ships only the CRD; `cozystack-encryption` ships the controller, the policies and the aggregated ClusterRole and depends on it; the platform enables both only with blockstor-csi.
 - E2E: a tenant gets a key on its first tenant-key PVC and reads its `VolumeEncryptionKey`; lock blocks a new pod and unlock lets it start; destroy cancelled within the grace period; destroy makes a restore unreadable; `Active` after destroy gives no key while old volumes exist, and a key of the same generation with a new ID once they are deleted; a deleted `VolumeEncryptionKey` does not lead to a new key; `kubectl delete` of the key Secret is denied; tenant deletion removes the key; a Velero restore into an empty namespace without the key gives `NewKeyBlocked` and no new key, and once the key is put back the volume opens; the same in `tenant-root`; an operator-written KMS-source Secret without the Velero label gets it where MutatingAdmissionPolicy is served and is refused where it is not, the labelled one opens volumes, and a revoked token shows as `KmsAccessDenied`.
