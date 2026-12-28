@@ -59,7 +59,7 @@ Unit coverage runs on every pull request: `substrate_proxmox_*` helm-unittest su
 Since then the lane has run, but not on `cozystack/cozystack`:
 - **Where.** A dedicated stand (three Cozystack nodes plus a runner VM, on a Proxmox VE cluster of the owner's) runs the lane from the owner's fork. The upstream repository has no `proxmox` runner and `vars.PROXMOX_NIGHTLY` is unset there, so no scheduled run exists on `cozystack/cozystack` and no public result.
 - **Results.** The first runs were red for causes the lane exists to catch: the fixture named node pools `md0` where the chart requires `<cluster>-<pool>` (cozystack#5000), the SSH key lost its trailing newline (cozystack#5090), and the CCM at v0.15.0 panicked, so no worker got a providerID. With #4917 overlaid on the stand on 2026-10-23 all five checks passed. After the stand moved to v1.7.1 the lane was green from a cold start on 2026-11-18 (about eight minutes of suite).
-- **Current state: red.** The last two runs, on 2026-12-02 against Proxmox VE 9.3.1 ([first](https://github.com/themoriarti/cozystack/actions/runs/46937766589), [second](https://github.com/themoriarti/cozystack/actions/runs/46951160296)), failed the same way: four of the five checks passed and the last one, worker replacement, timed out because capmox could not delete the old VM (see Versions). The lane has not run since; the fork's scheduled runs are skipped.
+- **Current state: red.** Two runs on 2026-12-02 against Proxmox VE 9.3.1 ([first](https://github.com/themoriarti/cozystack/actions/runs/46937766589), [second](https://github.com/themoriarti/cozystack/actions/runs/46951160296)), failed the same way: four of the five checks passed and the last one, worker replacement, timed out because capmox could not delete the old VM (see Versions). A [run on 2026-12-28](https://github.com/themoriarti/cozystack/actions/runs/52339642544), with a patched capmox v0.7.7 and less memory on the stand, failed earlier: the tenant control plane did not become ready, so no worker was created and the patch is not proven there yet. The fork's scheduled runs are skipped.
 - **Not yet shown.** The lane has not been shown red on the deliberate breakages in §4, and the stand runs a persistent management cluster, not a fresh VM per run.
 - **Versions.** The stand's Proxmox hosts moved to 9.3.1 on 2026-11-26. Proxmox VE 9.2.31 changed the `/cluster/nextid` wording that go-proxmox string-matched, which left capmox unable to delete VMs (luthermonson/go-proxmox#377, fixed in go-proxmox v0.12.0). capmox v0.9.2 as released by IONOS does not carry that fix, so on VE 9.2.31 and later deletion needs a build with it.
 
@@ -235,7 +235,7 @@ Tiers change promises, not manifests, so nothing rendered changes. Demotion leav
 
 1. **Done.** v1.7.0 shipped without a stated tier, with the CCM at v0.15.0. cozystack#4917 (digest pins, CCM v0.16.1) reached v1.7.1.
 2. **v1.8** shipped without a tier as well.
-3. **v1.9**: its changelog states Beta and the limitations. Before it, the lane is green again, which needs a capmox with go-proxmox v0.12.0 or later. Before or after it:
+3. **v1.9**: its changelog states Beta and the limitations. Before it, the lane is green again, which needs a capmox that recognises the new wording. Before or after it:
    - register the runner on `cozystack/cozystack` and enable the lane (`vars.PROXMOX_NIGHTLY`);
    - update CODEOWNERS and the labeler;
    - publish the documentation and the contract table;
