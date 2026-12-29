@@ -40,7 +40,7 @@ Nothing in the tree takes a `VolumeSnapshot` or a `VirtualMachineSnapshot` that 
 - A tenant takes a snapshot of a `VMDisk` or of a `VMInstance`, on demand or on a `Plan` schedule, with the backup objects they already use.
 - A snapshot of a running VM is crash-consistent at least, and filesystem-consistent when the guest agent is present.
 - A tenant reverts a disk or a VM to a snapshot in place, and can restore a disk snapshot into a new `VMDisk`.
-- Deleting the `Backup` deletes the snapshot. As with every other `Backup`, only an administrator can delete one.
+- Deleting the `Backup` deletes the snapshot. In this version only an administrator can delete one, as with every other `Backup`; tenants get the right in the next step of the rollout.
 - Works with any CSI driver that implements snapshots, not only LINSTOR.
 
 ### Non-goals
@@ -158,7 +158,7 @@ Tenants keep using `BackupJob`, `Backup`, `RestoreJob` and `Plan`, with no new t
 
 ## Security
 
-- No new tenant-writable objects and no new tenant rights. A tenant cannot delete a snapshot `Backup`; see Open questions.
+- No new tenant-writable objects and no new tenant rights in this version. A tenant cannot delete a snapshot `Backup` yet; see Rollout.
 - The controller's service account gets, cluster-wide: get, list, create, update and delete on `volumesnapshots` and `virtualmachinesnapshots`; get, create and delete on `virtualmachinerestores`; read access to the snapshot and storage classes; create and delete on `vmdisks`; update and patch on `persistentvolumeclaims`. Moving claims, suspending releases and halting VMs use the rights the Velero strategy already has.
 - RBAC cannot limit those to one application, so the isolation between applications is the driver's checks, each with a unit test:
   - the application is a `VMDisk` or a `VMInstance`. For a `BackupJob` the API group comes from the class route, which only an administrator writes, and the default class routes `apps.cozystack.io`; the driver checks the kind. A `targetApplicationRef` has to be of the same kind and, when it names a group, of `apps.cozystack.io`;
@@ -181,7 +181,7 @@ Tenants keep using `BackupJob`, `Backup`, `RestoreJob` and `Plan`, with no new t
 - A snapshot restore starts while a started `BackupJob` of any class runs for the application → it waits, for up to half an hour. A `BackupJob` that has not started already waits for a restore into its application.
 - A release the revert needs was suspended by an administrator → refused, since the revert would have to resume it.
 - The disk was resized after the snapshot → the revert brings it back at the snapshot's size, and the release upgrade after the revert grows it again to the `VMDisk`'s `storage` value.
-- The `VMInstance` or `VMDisk` was deleted → its `Backup` objects and snapshots stay. A revert in place is refused; a disk snapshot can be restored into a new `VMDisk`. A LINSTOR snapshot keeps its source resource alive, so the space is freed only when an administrator deletes the `Backup` objects.
+- The `VMInstance` or `VMDisk` was deleted → in this version its `Backup` objects and snapshots stay; step 3 of the rollout changes that. A revert in place is refused; a disk snapshot can be restored into a new `VMDisk`. A LINSTOR snapshot keeps its source resource alive, so the space is freed only when an administrator deletes the `Backup` objects.
 
 ## Testing
 
@@ -202,15 +202,14 @@ Not done yet:
 
 ## Rollout
 
-1. The driver and the `snapshot` class, off by default and enabled by an administrator.
-2. Dashboard: a Snapshots view filtered by class.
-3. On by default only if the first open question is answered that way, and not before the space snapshots take is counted. `snapshot` stays a class of its own then too.
+1. The driver and the `snapshot` class, off by default and enabled by an administrator. Shipped in cozystack#5703.
+2. Tenants delete their own snapshot `Backup` objects. "Snapshot, upgrade the guest, check, delete the snapshot" needs it, a tenant at the limit has no other way to take another snapshot, and a snapshot protects nothing from whoever can overwrite the disk. The tenant admin role of the backup controller gets `delete` on `backups`, without `deletecollection`. RBAC cannot select by field, so a ValidatingAdmissionPolicy shipped with the backup controller refuses a tenant's delete unless `spec.strategyRef` is a `Snapshot` strategy. The driver holds the deletion of a `Backup` while an unfinished `RestoreJob` reads it. e2e: a tenant deletes a snapshot `Backup`, and is refused deleting a Velero one.
+3. Snapshots go with their application: deleting a `VMDisk` or a `VMInstance` deletes its snapshot `Backup` objects. Bringing back a deleted disk is what a backup is for. A snapshot left behind holds the space of a disk the tenant's quota no longer counts, so only with this step does the limit per application bound a tenant's snapshots by its storage quota.
+4. Dashboard: a Snapshots view filtered by class, with a delete action.
+5. On by default, not before steps 2 and 3 have shipped, the space snapshots take is counted (community#50) and the e2e test runs in CI. `snapshot` stays a class of its own then too.
 
 ## Open questions
 
-- Should the snapshot class ever be on by default? It is opt-in now, because snapshots take space in a shared pool that no quota counts.
-- Should tenants delete their own snapshot `Backup` objects? "Snapshot, upgrade the guest, check, delete the snapshot" needs it, and a snapshot protects nothing from whoever can overwrite the disk. It takes `delete` on `backups` for the tenant admin role plus a ValidatingAdmissionPolicy in the backup controller that allows it only when `spec.strategyRef` is the `Snapshot` strategy, since RBAC cannot select by field. This version leaves it to administrators.
-- Should snapshots go with their `VMDisk`? Now they outlive it, so that a deleted disk can be brought back from one.
 - Is a separate tenant-facing name ("Snapshot" objects as aliases over `BackupJob`) worth its maintenance, or is the class name enough?
 
 ## Alternatives considered
