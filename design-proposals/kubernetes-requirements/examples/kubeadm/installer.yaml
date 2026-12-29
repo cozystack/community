@@ -1,0 +1,3 @@
+cozystack:
+  apiServerHost: 192.0.2.20
+  apiServerPort: "6443"

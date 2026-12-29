@@ -1,0 +1,52 @@
+apiVersion: cozystack.io/v1alpha1
+kind: PackageValues
+metadata:
+  name: cozystack.networking
+spec:
+  components:
+    cilium:
+      values:
+        cilium:
+          podAnnotations:
+            container.apparmor.security.beta.kubernetes.io/cilium-agent: unconfined
+            container.apparmor.security.beta.kubernetes.io/clean-cilium-state: unconfined
+            container.apparmor.security.beta.kubernetes.io/apply-sysctl-overwrites: unconfined
+---
+apiVersion: cozystack.io/v1alpha1
+kind: PackageValues
+metadata:
+  name: cozystack.linstor
+spec:
+  components:
+    linstor:
+      values:
+        drbd:
+          moduleLoader: true
+          shutdownGuard: true
+        lvmDir: /etc/lvm
+---
+apiVersion: cozystack.io/v1alpha1
+kind: Package
+metadata:
+  name: cozystack.cozystack-platform
+spec:
+  variant: isp-full
+  components:
+    platform:
+      values:
+        networking:
+          apiServerHost: 192.0.2.20
+          apiServerPort: "6443"
+          clusterDomain: cluster.local
+          podCIDR: 10.244.0.0/16
+          podGateway: 10.244.0.1
+          serviceCIDR: 10.96.0.0/12
+          joinCIDR: 100.64.0.0/16
+        publishing:
+          host: example.org
+          apiServerEndpoint: https://api.example.org:443
+          externalIPs:
+            - 192.0.2.10
+        authentication:
+          oidc:
+            enabled: true

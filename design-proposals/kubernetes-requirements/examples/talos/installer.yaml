@@ -1,0 +1,3 @@
+cozystack:
+  apiServerHost: localhost
+  apiServerPort: "7445"
