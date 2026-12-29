@@ -1,0 +1,38 @@
+apiVersion: cozystack.io/v1alpha1
+kind: PackageValues
+metadata:
+  name: cozystack.linstor
+spec:
+  components:
+    linstor:
+      values:
+        drbd:
+          moduleLoader: false
+          shutdownGuard: false
+        lvmDir: /var/etc/lvm
+---
+apiVersion: cozystack.io/v1alpha1
+kind: Package
+metadata:
+  name: cozystack.cozystack-platform
+spec:
+  variant: isp-full
+  components:
+    platform:
+      values:
+        networking:
+          apiServerHost: localhost
+          apiServerPort: "7445"
+          clusterDomain: cozy.local
+          podCIDR: 10.244.0.0/16
+          podGateway: 10.244.0.1
+          serviceCIDR: 10.96.0.0/16
+          joinCIDR: 100.64.0.0/16
+        publishing:
+          host: example.org
+          apiServerEndpoint: https://api.example.org:443
+          externalIPs:
+            - 192.0.2.10
+        authentication:
+          oidc:
+            enabled: true
