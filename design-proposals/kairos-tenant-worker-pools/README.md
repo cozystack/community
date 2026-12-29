@@ -23,6 +23,7 @@ Existing pools without a class keep their legacy Talos path and render unchanged
 
 ## Decisions
 
+- [0004. A Kairos pool on Proxmox clones a VM template that its class's tags and its Kubernetes minor select](./decisions/0004-a-kairos-pool-on-proxmox-clones-a-template-its-class-and-minor-select.md) — lifts the KubeVirt-only limit of Kairos pools.
 - [0003. A Kairos GPU worker boots a hoster disk with the NVIDIA driver, which its class declares and a hoster credential pulls](./decisions/0003-a-kairos-gpu-worker-boots-a-hoster-disk-with-the-nvidia-driver.md) — settles the Kairos GPU guest path, passthrough and vGPU, and pulls a GPU disk with a hoster credential.
 - [0002. Existing pools move onto a class through a post-upgrade hook of the pool chart](./decisions/0002-existing-pools-move-onto-a-class-through-a-post-upgrade-hook-of-the-pool-chart.md) — replaces the later migration stage with a hook of the pool chart.
 - [0001. Worker pools carry no OS settings; a different OS profile is a different WorkerClass](./decisions/0001-worker-pools-carry-no-os-settings.md) — withdraws the tenant OS overrides of this proposal.
@@ -46,7 +47,7 @@ The reason for a second OS is narrow: a hoster can add a driver or kernel module
 
 ### Non-goals
 
-No mutable in-place Kairos worker upgrades, no Kairos Proxmox image in the initial release, no general cloud-init input, no custom bootstrap family, no arbitrary Kubernetes patch override and no second catalog for private worker images. Moving all existing pools is not part of the initial Kairos upgrade.
+No mutable in-place Kairos worker upgrades, no Kairos Proxmox image in the initial release (Kairos on Proxmox follows in [decision 0004](./decisions/0004-a-kairos-pool-on-proxmox-clones-a-template-its-class-and-minor-select.md)), no general cloud-init input, no custom bootstrap family, no arbitrary Kubernetes patch override and no second catalog for private worker images. Moving all existing pools is not part of the initial Kairos upgrade.
 
 ## Design
 
@@ -193,7 +194,7 @@ For the first stage, ComputePlane retains that existing Talos contract and emits
 | Family/path | KubeVirt | Proxmox |
 | --- | --- | --- |
 | Legacy or classified Talos | Factory raw image over HTTP or CDI golden clone; TalosConfigTemplate. | Existing nocloud VM template selected by exact tags; TalosConfigTemplate. |
-| Classified Kairos | CDI imports an OCI container disk, EFI firmware; KairosConfigTemplate with `distribution: kubeadm`. | Not supported initially; requires a suitable Proxmox image/template and bootstrap integration. |
+| Classified Kairos | CDI imports an OCI container disk, EFI firmware; KairosConfigTemplate with `distribution: kubeadm`. | Not in the initial release. A VM template selected by the class's tags and the pool's minor; KairosConfigTemplate with the differences of [decision 0004](./decisions/0004-a-kairos-pool-on-proxmox-clones-a-template-its-class-and-minor-select.md). |
 
 The Kairos pool renders the same pool-level MachineDeployment, MachineHealthCheck and WorkloadMonitor shapes as the Talos implementation, with the appropriate infrastructure and bootstrap references. Its reconcile Job waits for the tenant apiserver Service and management DNS Service addresses, then applies a ConfigMap-backed KairosConfigTemplate. Tenant settings are data, not executable script. The Job's `envsubst` handles only the four runtime variables `SVC_IP`, `COREDNS_IP`, `RELEASE` and `NS`. Its get/patch/update permissions are limited to its pool template; RBAC cannot restrict create by resource name.
 
