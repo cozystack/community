@@ -25,7 +25,8 @@ Every public cloud supports multi-homed VMs: OCI secondary VNICs, AWS secondary 
 
 ## Decisions
 
-- [0001. A VM's values name its interfaces, and every application joins a VPC through one `vpc` object](./decisions/0001-a-vm-names-its-interfaces-and-every-application-joins-a-vpc-through-one-vpc-object.md)
+- [0002. A managed service names its route table in `vpc.routeTable`](./decisions/0002-a-managed-service-names-its-route-table-in-vpc-routetable.md)
+- [0001. A VM's values name its interfaces, and every application joins a VPC through one `vpc` object](./decisions/0001-a-vm-names-its-interfaces-and-every-application-joins-a-vpc-through-one-vpc-object.md), partly superseded by [0002](./decisions/0002-a-managed-service-names-its-route-table-in-vpc-routetable.md)
 
 ## Context
 
@@ -115,7 +116,7 @@ template:
         multus: {networkName: tenant-a/virtualprivatecloud-backend}
 ```
 
-An interface has a `vpc` object, an optional `ip` and `extraAddresses` (§4). `vpc` holds what belongs to the VPC: its `name`, `securityGroups` and, on `primaryInterface` only, `routeTable`. `Kubernetes`, `KubernetesNodes` and managed services join a VPC through a top-level `vpc` of the same type (decision 0001). `vpc.name` is the name of a VirtualPrivateCloud in the VM's namespace. `vpc.securityGroups` names up to 16 cozyplane SecurityGroups of that VPC; the chart writes them to the interface's PortClaim (cozyplane#108), and they are the one part of a claim that can change afterwards. An interface attached to a group passes only what its groups admit, and a name that no SecurityGroup of the VPC has closes the interface until one exists. `primaryInterface.vpc.name` cannot change after the VM is created, and neither can the `ip` of an interface while the VM is in its VPC. `vpc.routeTable` routes the pod interface, so it needs `primaryInterface.vpc.name` and is refused on an additional interface.
+An interface has a `vpc` object, an optional `ip` and `extraAddresses` (§4). `vpc` holds what belongs to the VPC: its `name`, `securityGroups` and, on `primaryInterface` only, `routeTable`. `Kubernetes`, `KubernetesNodes` and managed services join a VPC through a top-level `vpc` of the same type (decision 0001). A managed service takes `routeTable` there too (decision 0002). `vpc.name` is the name of a VirtualPrivateCloud in the VM's namespace. `vpc.securityGroups` names up to 16 cozyplane SecurityGroups of that VPC; the chart writes them to the interface's PortClaim (cozyplane#108), and they are the one part of a claim that can change afterwards. An interface attached to a group passes only what its groups admit, and a name that no SecurityGroup of the VPC has closes the interface until one exists. `primaryInterface.vpc.name` cannot change after the VM is created, and neither can the `ip` of an interface while the VM is in its VPC. `vpc.routeTable` routes the pod interface, so it needs `primaryInterface.vpc.name` and is refused on an additional interface.
 
 `vpc` is served on the cozyplane variant only. On Kube-OVN the pod interface cannot be in a VPC, and an additional interface names a `NetworkAttachmentDefinition` of the VM's namespace in `networkAttachment`. An entry of `additionalInterfaces` sets exactly one of `vpc.name` and `networkAttachment`:
 

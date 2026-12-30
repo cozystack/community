@@ -2,7 +2,7 @@
 
 - **Number:** `0001`
 - **Date:** `2026-12-29`
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [`0002`](./0002-a-managed-service-names-its-route-table-in-vpc-routetable.md) (a managed service has `name` and `securityGroups` only)
 - **Deciders:** `@lllamnyp`
 - **Proposal:** [`../README.md`](../README.md)
 - **Decided in:** [`cozystack/community#191`](https://github.com/cozystack/community/pull/191)
